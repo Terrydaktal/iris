@@ -490,6 +490,7 @@ impl ImageViewer {
             }
         }
         let mut latest_revision = 0;
+        self.sidebar_info_rx = None;
         for cache_path in &cache_paths {
             self.thumbnail_loader.invalidate(cache_path);
             self.viewer_textures.remove(cache_path.as_path());

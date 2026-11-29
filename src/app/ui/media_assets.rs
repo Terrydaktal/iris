@@ -214,34 +214,99 @@ impl ImageViewer {
         });
     }
 
-    pub(crate) fn get_file_resolution_and_size(&self, path: &Path) -> String {
-        if let Some(cached) = self.resolution_size_cache.borrow().get(path) {
-            return cached.clone();
-        }
-        let result = file_resolution_and_size(path);
-        self.resolution_size_cache
-            .borrow_mut()
-            .insert(path.to_path_buf(), result.clone());
-        result
-    }
+    pub(crate) fn get_duplicate_media_info(
+        &self,
+        path: &Path,
+        file_name: &str,
+        is_video: bool,
+    ) -> String {
+        let probed = self.resolution_size_cache.borrow();
+        let info = if let Some(cached) = probed.get(path) {
+            cached.clone()
+        } else {
+            let indexed = (!self.viewer_texture_revisions.contains_key(path))
+                .then_some(())
+                .and_then(|_| self.db_indices.as_ref())
+                .and_then(|index| {
+                    let info = index.media_info.get(file_name)?;
+                    let mtime = index.source_mtime_by_file.get(file_name)?;
+                    let updated =
+                        chrono::DateTime::from_timestamp(*mtime, 0)?.with_timezone(&chrono::Local);
+                    let text = super::super::formatting::format_size_and_modified(
+                        Some(info.bytes),
+                        Some(updated),
+                    );
+                    if is_video {
+                        Some(text)
+                    } else {
+                        info.dimensions.map(|(w, h)| format!("{w}x{h} | {text}"))
+                    }
+                });
+            indexed.unwrap_or_else(|| {
+                self.sidebar_info_requests
+                    .borrow_mut()
+                    .push((path.to_path_buf(), is_video));
+                "Loading file info...".to_string()
+            })
+        };
 
-    pub(crate) fn get_duplicate_media_info(&self, path: &Path, is_video: bool) -> String {
         if !is_video {
-            return self.get_file_resolution_and_size(path);
+            return info;
         }
-        let size_modified = file_size_and_modified(path);
         let metadata = self.cached_video_metadata(path);
         let duration = metadata
             .and_then(|metadata| metadata.duration_sec)
             .map(format_video_duration)
             .unwrap_or_else(|| "n/a".to_string());
         let resolution = metadata
-            .and_then(|metadata| match (metadata.width, metadata.height) {
-                (Some(width), Some(height)) => Some(format!("{}x{}", width, height)),
-                _ => None,
-            })
+            .and_then(|metadata| metadata.width.zip(metadata.height))
+            .map(|(w, h)| format!("{w}x{h}"))
             .unwrap_or_else(|| "n/a".to_string());
-        format!("{} | {} | {}", duration, resolution, size_modified)
+        format!("{duration} | {resolution} | {info}")
+    }
+
+    pub(crate) fn load_visible_sidebar_info(
+        &mut self,
+        ctx: &egui::Context,
+        thumbnails_pending: bool,
+    ) {
+        if let Some(rx) = self.sidebar_info_rx.take() {
+            match rx.try_recv() {
+                Ok((path, text)) => {
+                    self.resolution_size_cache.get_mut().insert(path, text);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.sidebar_info_rx = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        let requests = self.sidebar_info_requests.get_mut();
+        let request = if thumbnails_pending || self.sidebar_info_rx.is_some() {
+            None
+        } else {
+            let done = self.resolution_size_cache.get_mut();
+            requests
+                .iter()
+                .find(|(path, _)| !done.contains_key(path))
+                .cloned()
+        };
+        requests.clear();
+        let Some((path, is_video)) = request else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sidebar_info_rx = Some(rx);
+        let ctx = ctx.clone();
+        super::super::thumbnails::spawn_preview_io(move || {
+            let text = if is_video {
+                file_size_and_modified(&path)
+            } else {
+                file_resolution_and_size(&path)
+            };
+            if tx.send((path, text)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub(crate) fn draw_thumbnail_async(

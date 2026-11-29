@@ -6,9 +6,21 @@ use std::path::Path;
 
 pub(crate) fn file_size_and_modified(path: &Path) -> String {
     let metadata = std::fs::metadata(path).ok();
-    let size_label = match metadata.as_ref() {
-        Some(meta) => {
-            let bytes = meta.len();
+    format_size_and_modified(
+        metadata.as_ref().map(|meta| meta.len()),
+        metadata
+            .as_ref()
+            .and_then(|meta| meta.modified().ok())
+            .map(DateTime::<Local>::from),
+    )
+}
+
+pub(crate) fn format_size_and_modified(
+    bytes: Option<u64>,
+    modified: Option<DateTime<Local>>,
+) -> String {
+    let size_label = match bytes {
+        Some(bytes) => {
             const KB: u64 = 1024;
             const MB: u64 = KB * 1024;
             const GB: u64 = MB * 1024;
@@ -24,14 +36,8 @@ pub(crate) fn file_size_and_modified(path: &Path) -> String {
         }
         None => "n/a".to_string(),
     };
-    let modified_label = metadata
-        .as_ref()
-        .and_then(|meta| meta.modified().ok())
-        .map(|modified| {
-            DateTime::<Local>::from(modified)
-                .format("%Y-%m-%d")
-                .to_string()
-        })
+    let modified_label = modified
+        .map(|modified| modified.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "unknown".to_string());
     format!("{} | Modified {}", size_label, modified_label)
 }

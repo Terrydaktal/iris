@@ -23,6 +23,8 @@ impl ImageViewer {
         self.filename_search_results = None;
         self.thumbnail_loader.clear();
         self.video_duration_cache.borrow_mut().clear();
+        self.resolution_size_cache.get_mut().clear();
+        self.sidebar_info_rx = None;
 
         let start_dir = if self.open_target_is_dir {
             self.open_target.clone()

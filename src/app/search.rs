@@ -1,3 +1,4 @@
+use super::model::IndexedMediaInfo;
 use super::*;
 use chrono::{Local, LocalResult, NaiveDateTime, TimeZone};
 
@@ -424,6 +425,11 @@ pub(crate) async fn load_supplemental_database_indices(
     if has_source_mtime {
         selected_columns.push("source_mtime_ns");
     }
+    for name in ["source_size", "image_width", "image_height"] {
+        if table_schema.field_with_name(name).is_ok() {
+            selected_columns.push(name);
+        }
+    }
     let stream = table
         .query()
         .select(Select::columns(&selected_columns))
@@ -439,6 +445,7 @@ pub(crate) async fn load_supplemental_database_indices(
 
     let mut similar_by_master: HashMap<String, Vec<SimilarFile>> = HashMap::new();
     let mut source_mtime_by_file: HashMap<String, i64> = HashMap::new();
+    let mut media_info = HashMap::new();
     let mut phash_master_by_file: HashMap<String, String> = HashMap::new();
     let mut phash_members_by_master: HashMap<String, Vec<String>> = HashMap::new();
     let mut phash_by_file: HashMap<String, u64> = HashMap::new();
@@ -465,6 +472,15 @@ pub(crate) async fn load_supplemental_database_indices(
         let source_mtime_ns = batch
             .column_by_name("source_mtime_ns")
             .and_then(|column| column.as_any().downcast_ref::<Int64Array>());
+        let sizes = batch
+            .column_by_name("source_size")
+            .and_then(|col| col.as_any().downcast_ref::<Int64Array>());
+        let image_width = batch
+            .column_by_name("image_width")
+            .and_then(|col| col.as_any().downcast_ref::<Int32Array>());
+        let image_height = batch
+            .column_by_name("image_height")
+            .and_then(|col| col.as_any().downcast_ref::<Int32Array>());
         let cross_media_matches = batch
             .column_by_name("cross_media_matches")
             .and_then(|column| column.as_any().downcast_ref::<ListArray>());
@@ -474,6 +490,23 @@ pub(crate) async fn load_supplemental_database_indices(
                 continue;
             }
             let file_name = file_names.value(row).to_string();
+            if let Some(bytes) = sizes
+                .filter(|col| !col.is_null(row))
+                .and_then(|col| u64::try_from(col.value(row)).ok())
+            {
+                let dimension = |col: Option<&Int32Array>| {
+                    col.filter(|col| !col.is_null(row))
+                        .and_then(|col| u32::try_from(col.value(row)).ok())
+                        .filter(|&n| n != 0)
+                };
+                media_info.insert(
+                    file_name.clone(),
+                    IndexedMediaInfo {
+                        bytes,
+                        dimensions: dimension(image_width).zip(dimension(image_height)),
+                    },
+                );
+            }
             if let Some(source_mtime_ns) = source_mtime_ns
                 && !source_mtime_ns.is_null(row)
             {
@@ -776,6 +809,7 @@ pub(crate) async fn load_supplemental_database_indices(
         ocr_embedded_files: ocr_seen,
         similar_by_master,
         source_mtime_by_file,
+        media_info,
         phash_master_by_file,
         phash_members_by_master,
         phash_by_file,

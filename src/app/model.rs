@@ -355,6 +355,12 @@ pub(crate) struct DuplicateDateIndex {
     pub(crate) sift_members_by_root: Arc<HashMap<String, Vec<String>>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedMediaInfo {
+    pub(crate) bytes: u64,
+    pub(crate) dimensions: Option<(u32, u32)>,
+}
+
 pub(crate) struct DatabaseIndices {
     pub(crate) clip_index: Arc<ClipIndex>,
     pub(crate) face_index: Arc<FaceIndex>,
@@ -363,6 +369,7 @@ pub(crate) struct DatabaseIndices {
     pub(crate) ocr_embedded_files: Arc<HashSet<String>>,
     pub(crate) similar_by_master: HashMap<String, Vec<SimilarFile>>,
     pub(crate) source_mtime_by_file: Arc<HashMap<String, i64>>,
+    pub(crate) media_info: Arc<HashMap<String, IndexedMediaInfo>>,
     pub(crate) phash_master_by_file: Arc<HashMap<String, String>>,
     pub(crate) phash_members_by_master: Arc<HashMap<String, Vec<String>>>,
     pub(crate) phash_by_file: HashMap<String, u64>,
@@ -393,6 +400,7 @@ pub(crate) struct SupplementalDbData {
     pub(crate) ocr_embedded_files: HashSet<String>,
     pub(crate) similar_by_master: HashMap<String, Vec<SimilarFile>>,
     pub(crate) source_mtime_by_file: HashMap<String, i64>,
+    pub(crate) media_info: HashMap<String, IndexedMediaInfo>,
     pub(crate) phash_master_by_file: HashMap<String, String>,
     pub(crate) phash_members_by_master: HashMap<String, Vec<String>>,
     pub(crate) phash_by_file: HashMap<String, u64>,
@@ -555,6 +563,8 @@ pub(crate) struct ImageViewer {
     pub(crate) db_filename_by_path: HashMap<PathBuf, String>,
     pub(crate) video_still_cache: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
     pub(crate) resolution_size_cache: std::cell::RefCell<HashMap<PathBuf, String>>,
+    pub(crate) sidebar_info_requests: std::cell::RefCell<Vec<(PathBuf, bool)>>,
+    pub(crate) sidebar_info_rx: Option<std::sync::mpsc::Receiver<(PathBuf, String)>>,
     pub(crate) db_filename_cache: std::cell::RefCell<HashMap<PathBuf, String>>,
     pub(crate) metadata_rx: std::sync::mpsc::Receiver<MetadataLoadResult>,
     pub(crate) metadata_worker_queue: Arc<MetadataJobQueue>,

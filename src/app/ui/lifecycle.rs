@@ -215,6 +215,8 @@ impl ImageViewer {
             db_filename_by_path: HashMap::new(),
             video_still_cache: std::cell::RefCell::new(HashMap::new()),
             resolution_size_cache: std::cell::RefCell::new(HashMap::new()),
+            sidebar_info_requests: std::cell::RefCell::default(),
+            sidebar_info_rx: None,
             db_filename_cache: std::cell::RefCell::new(HashMap::new()),
             metadata_rx,
             metadata_worker_queue,
@@ -364,6 +366,7 @@ impl ImageViewer {
                     ocr_embedded_files: Arc::new(HashSet::new()),
                     similar_by_master: HashMap::new(),
                     source_mtime_by_file: Arc::new(HashMap::new()),
+                    media_info: Arc::new(HashMap::new()),
                     phash_master_by_file: Arc::new(HashMap::new()),
                     phash_members_by_master: Arc::new(HashMap::new()),
                     phash_by_file: HashMap::new(),
@@ -395,6 +398,7 @@ impl ImageViewer {
                     indices.ocr_embedded_files = Arc::new(data.ocr_embedded_files);
                     indices.similar_by_master = data.similar_by_master;
                     indices.source_mtime_by_file = Arc::new(data.source_mtime_by_file);
+                    indices.media_info = Arc::new(data.media_info);
                     indices.phash_master_by_file = Arc::new(data.phash_master_by_file);
                     indices.phash_members_by_master = Arc::new(data.phash_members_by_master);
                     indices.phash_by_file = data.phash_by_file;

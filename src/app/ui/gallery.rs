@@ -737,9 +737,11 @@ impl ImageViewer {
                                         .inner_margin(0.0)
                                         .corner_radius(6.0)
                                         .show(&mut child_ui, |ui| {
+                                            let bytes = item.db_filename.as_ref().and_then(|key| self.db_indices
+                                                .as_ref()?.media_info.get(key)).map(|info| info.bytes);
                                             match self.thumbnail_loader.tile(
                                                 path, item.db_filename.as_deref(), item.timestamp_sec,
-                                                egui::vec2(tile_width, tile_height), ThumbnailStyle::Gallery, None, ctx,
+                                                egui::vec2(tile_width, tile_height), ThumbnailStyle::Gallery, bytes, ctx,
                                             ) {
                                                 PreviewTile::Ready(texture) => {
                                                     ui.painter().image(texture.id(), rect,

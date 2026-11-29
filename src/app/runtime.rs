@@ -1,5 +1,32 @@
 use super::*;
 
+fn visible_duplicate_row(
+    ui: &mut egui::Ui,
+    row_id: impl std::hash::Hash,
+    estimate: f32,
+) -> Option<(egui::Id, f32)> {
+    let id = ui.make_persistent_id((row_id, ui.available_width().round() as u32));
+    let top = ui.cursor().top();
+    let height = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(estimate);
+    let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+    if ui.is_rect_visible(rect) {
+        Some((id, top))
+    } else {
+        ui.allocate_space(egui::vec2(
+            0.0,
+            (height - ui.spacing().item_spacing.y).max(0.0),
+        ));
+        None
+    }
+}
+
+fn remember_duplicate_row(ui: &egui::Ui, id: egui::Id, top: f32) {
+    let height = ui.cursor().top() - top;
+    if height > 0.0 {
+        ui.data_mut(|data| data.insert_temp(id, height));
+    }
+}
+
 impl eframe::App for ImageViewer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Err(error) = self.desktop.poll() {
@@ -677,66 +704,7 @@ impl eframe::App for ImageViewer {
                                 }
                                 let video_hash_unique_count = video_hash_unique_files.len();
 
-                                // Precompute SIFT members metadata
-                                // source_path = original file (video/image), preview_path = video still or image
-                                let mut displayed_sift_metadata = Vec::new();
                                 let roots = get_db_roots();
-                                for member in &displayed_sift_members {
-                                    let source_path_opt = resolve_source_path(&roots, member).ok();
-                                    let preview_path_opt = source_path_opt.as_ref().map(|p| self.get_thumbnail_path(p));
-                                    let member_is_video = is_video_path(Path::new(member))
-                                        || source_path_opt.as_ref().is_some_and(|p| is_video_path(p));
-                                    let res_size_str = source_path_opt.as_ref()
-                                        .map(|p| self.get_duplicate_media_info(p, member_is_video))
-                                        .unwrap_or_else(|| "n/a".to_string());
-                                    let sift_str = if sift_members.len() <= 1 && member == &filename {
-                                        "SIFT: no grouped match".to_string()
-                                    } else if member == &master_file_name {
-                                        "SIFT: group root".to_string()
-                                    } else {
-                                        sift_info_line(&indices.sift_info_by_file, member)
-                                    };
-                                    let has_clip = clip_embedded_files.contains(member);
-                                    let has_ocr = ocr_embedded_files.contains(member);
-                                    let skipped = skipped_processing_files.contains(member);
-                                    displayed_sift_metadata.push((member.clone(), source_path_opt, preview_path_opt, member_is_video, res_size_str, sift_str, has_clip, has_ocr, skipped));
-                                }
-                                let mut database_details: HashMap<(String, String), Vec<String>> = HashMap::new();
-                                for (member, _, _, member_is_video, _, _, _, _, _) in &displayed_sift_metadata {
-                                    if !self.expanded_duplicate_rows.contains(member) {
-                                        continue;
-                                    }
-                                    database_details.insert(
-                                        (master_file_name.clone(), member.clone()),
-                                        duplicate_database_detail_lines(
-                                            member,
-                                            &master_file_name,
-                                            *member_is_video,
-                                            &indices.phash_by_file,
-                                            &indices.video_frame_phashes_by_file,
-                                        ),
-                                    );
-                                }
-                                for similar_groups in [&phash_similar_groups, &video_hash_similar_groups] {
-                                    for (group_seed, _, group_items) in similar_groups {
-                                        for item in group_items {
-                                            if !self.expanded_duplicate_rows.contains(&item.file_name) {
-                                                continue;
-                                            }
-                                            database_details.insert(
-                                                (group_seed.clone(), item.file_name.clone()),
-                                                duplicate_database_detail_lines(
-                                                    &item.file_name,
-                                                    group_seed,
-                                                    item.is_video,
-                                                    &indices.phash_by_file,
-                                                    &indices.video_frame_phashes_by_file,
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-
                                 ui.heading("👥 Duplicate Matches");
                                 ui.add_space(4.0);
                                 ui.weak(format!("Current: {}", filename));
@@ -759,23 +727,34 @@ impl eframe::App for ImageViewer {
                                     let side_thumb = 90.0_f32;
 
                                     // 1. SIFT Cluster Members (Duplicates)
-                                    if !displayed_sift_metadata.is_empty() {
+                                    if !displayed_sift_members.is_empty() {
                                         ui.horizontal(|ui| {
                                             ui.colored_label(egui::Color32::from_rgb(100, 200, 100), "✓ SIFT Group");
-                                            ui.weak(format!("({} files)", displayed_sift_metadata.len()));
+                                            ui.weak(format!("({} files)", displayed_sift_members.len()));
                                         });
                                         ui.add_space(6.0);
 
-                                        for (member, source_path_opt, preview_path_opt, member_is_video, res_size_str, sift_str, has_clip, has_ocr, skipped) in &displayed_sift_metadata {
-                                            let detail_lines = database_details
-                                                .get(&(master_file_name.clone(), member.clone()))
-                                                .cloned()
-                                                .unwrap_or_default();
+                                        for member in &displayed_sift_members {
                                             let expanded = self.expanded_duplicate_rows.contains(member);
+                                            let Some((row_id, row_top)) = visible_duplicate_row(ui, ("sift", &master_file_name, member, expanded), side_thumb + 30.0) else { continue };
+                                            let source_path_opt = resolve_source_path(&roots, member).ok();
+                                            let member_is_video = is_video_path(Path::new(member));
+                                            let res_size_str = source_path_opt.as_ref()
+                                                .map(|p| self.get_duplicate_media_info(p, member, member_is_video))
+                                                .unwrap_or_else(|| "n/a".to_string());
+                                            let sift_str = if sift_members.len() <= 1 && member == &filename {
+                                                "SIFT: no grouped match".to_string()
+                                            } else if member == &master_file_name {
+                                                "SIFT: group root".to_string()
+                                            } else {
+                                                sift_info_line(&self.db_indices.as_ref().unwrap().sift_info_by_file, member)
+                                            };
+                                            let has_clip = clip_embedded_files.contains(member);
+                                            let has_ocr = ocr_embedded_files.contains(member);
+                                            let skipped = skipped_processing_files.contains(member);
+                                            let detail_lines = self.duplicate_details(expanded, member, &master_file_name, member_is_video);
                                             ui.horizontal(|ui| {
-                                                // Left: Thumbnail preview (use preview_path for video stills)
-                                                let thumb_path = preview_path_opt.as_ref().or(source_path_opt.as_ref());
-                                                if let Some(t_path) = thumb_path {
+                                                if let Some(t_path) = &source_path_opt {
                                                     self.draw_thumbnail_async(ui, t_path, member, side_thumb);
                                                 } else {
                                                     let (rect, _) = ui.allocate_exact_size(
@@ -789,10 +768,10 @@ impl eframe::App for ImageViewer {
                                                 ui.vertical(|ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.colored_label(
-                                                            if *member_is_video { egui::Color32::LIGHT_BLUE } else { egui::Color32::LIGHT_GREEN },
-                                                            if *member_is_video { "📹 Video" } else { "🖼 Image" }
+                                                            if member_is_video { egui::Color32::LIGHT_BLUE } else { egui::Color32::LIGHT_GREEN },
+                                                            if member_is_video { "📹 Video" } else { "🖼 Image" }
                                                         );
-                                                        draw_embedding_markers(ui, *has_clip, *has_ocr, *skipped);
+                                                        draw_embedding_markers(ui, has_clip, has_ocr, skipped);
                                                         if member == &filename {
                                                             ui.colored_label(egui::Color32::from_rgb(255, 180, 50), "• Active");
                                                         }
@@ -808,7 +787,7 @@ impl eframe::App for ImageViewer {
                                                             if ui.button("📂 Open Folder").clicked() {
                                                                 open_in_dolphin_or_fallback(s_path);
                                                             }
-                                                            if *member_is_video {
+                                                            if member_is_video {
                                                                 if ui.button("▶ Open in mpv").clicked() {
                                                                     self.open_video_in_mpv(s_path, None);
                                                                 }
@@ -847,6 +826,7 @@ impl eframe::App for ImageViewer {
                                             ui.add_space(8.0);
                                             ui.separator();
                                             ui.add_space(8.0);
+                                            remember_duplicate_row(ui, row_id, row_top);
                                         }
                                         ui.add_space(8.0);
                                     }
@@ -888,29 +868,23 @@ impl eframe::App for ImageViewer {
                                                     ui.add_space(6.0);
 
                                                     let row_height = side_thumb + 24.0;
-                                                    for item in group_items.iter().cloned() {
+                                                    for item in group_items {
+                                                        let expanded = self.expanded_duplicate_rows.contains(&item.file_name);
+                                                        let Some((row_id, row_top)) = visible_duplicate_row(ui, (section_title, group_seed, &item.file_name, expanded), row_height + 8.0) else { continue };
                                                         let source_path_opt = resolve_source_path(&roots, &item.file_name).ok();
-                                                        let preview_path_opt = source_path_opt.as_ref().map(|p| self.get_thumbnail_path(p));
                                                         let item_is_video = item.is_video
                                                             || is_video_path(Path::new(&item.file_name))
                                                             || source_path_opt.as_ref().is_some_and(|p| is_video_path(p));
                                                         let res_size_str = source_path_opt.as_ref()
-                                                            .map(|p| self.get_duplicate_media_info(p, item_is_video))
+                                                            .map(|p| self.get_duplicate_media_info(p, &item.file_name, item_is_video))
                                                             .unwrap_or_else(|| "n/a".to_string());
                                                         let item_has_clip = clip_embedded_files.contains(&item.file_name);
                                                         let item_has_ocr = ocr_embedded_files.contains(&item.file_name);
                                                         let item_skipped = skipped_processing_files.contains(&item.file_name);
-                                                        let detail_lines = database_details
-                                                            .get(&(group_seed.clone(), item.file_name.clone()))
-                                                            .cloned()
-                                                            .unwrap_or_default();
-                                                        let expanded = self.expanded_duplicate_rows.contains(&item.file_name);
-
+                                                        let detail_lines = self.duplicate_details(expanded, &item.file_name, group_seed, item_is_video);
                                                         ui.allocate_ui(egui::vec2(ui.available_width(), row_height), |ui| {
                                                             ui.horizontal(|ui| {
-                                                                // Left: Thumbnail preview (use preview_path for video stills)
-                                                                let thumb_path = preview_path_opt.as_ref().or(source_path_opt.as_ref());
-                                                                if let Some(t_path) = thumb_path {
+                                                                if let Some(t_path) = &source_path_opt {
                                                                     self.draw_thumbnail_async(ui, t_path, &item.file_name, side_thumb);
                                                                 } else {
                                                                     let (rect, _) = ui.allocate_exact_size(
@@ -999,6 +973,7 @@ impl eframe::App for ImageViewer {
                                                                 });
                                                             });
                                                         });
+                                                        remember_duplicate_row(ui, row_id, row_top);
                                                     }
                                                 });
                                             ui.add_space(8.0);
@@ -1452,9 +1427,32 @@ impl eframe::App for ImageViewer {
 }
 
 impl ImageViewer {
+    fn duplicate_details(
+        &self,
+        expanded: bool,
+        file: &str,
+        reference: &str,
+        is_video: bool,
+    ) -> Vec<String> {
+        if !expanded {
+            return Vec::new();
+        }
+        let Some(indices) = self.db_indices.as_ref() else {
+            return Vec::new();
+        };
+        duplicate_database_detail_lines(
+            file,
+            reference,
+            is_video,
+            &indices.phash_by_file,
+            &indices.video_frame_phashes_by_file,
+        )
+    }
+
     fn load_visible_previews(&mut self, ctx: &egui::Context) {
         let thumbnails_pending = self.thumbnail_loader.load_visible(ctx, &self.diagnostics);
         self.load_visible_video_metadata(ctx, thumbnails_pending);
+        self.load_visible_sidebar_info(ctx, thumbnails_pending);
     }
 
     fn poll_filename_search(&mut self, ctx: &egui::Context) {
