@@ -35,6 +35,7 @@ impl ImageViewer {
         let (tx, rx) = std::sync::mpsc::channel();
         self.recursive_rx = Some(rx);
         let diagnostics = self.diagnostics.clone();
+        let priority = Arc::clone(&self.thumbnail_loader.disk_priority);
 
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("gallery_recursive_scan");
@@ -46,6 +47,7 @@ impl ImageViewer {
                 &mut visited,
                 &scan_token,
                 scan_generation,
+                &priority,
             );
             task.complete();
         });

@@ -245,6 +245,7 @@ pub(crate) struct ThumbnailLoader {
     pixels: usize,
     failures: HashMap<PreviewKey, FailedPreview>,
     stills: Arc<Mutex<HashMap<(String, u64), Option<PathBuf>>>>,
+    pub(crate) disk_priority: Arc<super::media_scan::PreviewPriority>,
     tx: mpsc::Sender<ThumbnailResult>,
     rx: mpsc::Receiver<ThumbnailResult>,
 }
@@ -265,6 +266,7 @@ impl Default for ThumbnailLoader {
             pixels: 0,
             failures: HashMap::new(),
             stills: Arc::default(),
+            disk_priority: Arc::default(),
             tx,
             rx,
         }
@@ -274,6 +276,7 @@ impl Default for ThumbnailLoader {
 impl Drop for ThumbnailLoader {
     fn drop(&mut self) {
         self.queue.clear();
+        self.disk_priority.set_paths(std::iter::empty());
     }
 }
 
@@ -343,6 +346,7 @@ impl ThumbnailLoader {
         self.pixels = 0;
         self.failures.clear();
         self.refresh_index();
+        self.disk_priority.set_paths(std::iter::empty());
     }
 
     pub(crate) fn refresh_index(&mut self) {
@@ -467,6 +471,13 @@ impl ThumbnailLoader {
             .requests
             .iter()
             .any(|r| self.visible.contains(&r.key));
+        self.disk_priority.set_paths(
+            self.queue
+                .requests
+                .iter()
+                .filter(|r| self.visible.contains(&r.key))
+                .map(|r| r.key.path.as_path()),
+        );
         if let Some(delay) = settling {
             ctx.request_repaint_after(delay);
         }

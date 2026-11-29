@@ -79,8 +79,10 @@ pub(crate) fn collect_images_recursive_cancelable(
     visited: &mut HashSet<PathBuf>,
     token: &AtomicU64,
     generation: u64,
+    priority: &PreviewPriority,
 ) {
-    if token.load(Ordering::Relaxed) != generation {
+    let disk = disk_for_path(dir);
+    if !priority.wait(disk.as_deref(), token, generation) {
         return;
     }
     let canon_dir = match dir.canonicalize() {
@@ -92,7 +94,7 @@ pub(crate) fn collect_images_recursive_cancelable(
     }
     if let Ok(entries) = std::fs::read_dir(&canon_dir) {
         for entry in entries.filter_map(|e| e.ok()) {
-            if token.load(Ordering::Relaxed) != generation {
+            if !priority.wait(disk.as_deref(), token, generation) {
                 return;
             }
             let Ok(file_type) = entry.file_type() else {
@@ -103,7 +105,9 @@ pub(crate) fn collect_images_recursive_cancelable(
             }
             let path = entry.path();
             if file_type.is_dir() {
-                collect_images_recursive_cancelable(&path, tx, visited, token, generation);
+                collect_images_recursive_cancelable(
+                    &path, tx, visited, token, generation, priority,
+                );
             } else if file_type.is_file() {
                 // The directory is already canonical and symlinks are skipped.
                 // Do not perform a separate filesystem lookup for every file.
@@ -229,7 +233,14 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel();
         let token = AtomicU64::new(1);
-        collect_images_recursive_cancelable(&root, &tx, &mut HashSet::new(), &token, 1);
+        collect_images_recursive_cancelable(
+            &root,
+            &tx,
+            &mut HashSet::new(),
+            &token,
+            1,
+            &PreviewPriority::default(),
+        );
         drop(tx);
         let mut found: Vec<_> = rx.try_iter().collect();
         found.sort();
@@ -249,7 +260,130 @@ mod tests {
             &mut HashSet::new(),
             &AtomicU64::new(2),
             1,
+            &PreviewPriority::default(),
         );
         assert_eq!(rx.try_iter().count(), 0);
     }
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewPriority {
+    active: std::sync::Mutex<HashSet<String>>,
+    changed: std::sync::Condvar,
+}
+
+impl PreviewPriority {
+    pub(crate) fn set_paths<'a>(&self, paths: impl Iterator<Item = &'a Path>) {
+        let mut next = paths.filter_map(disk_for_path).collect::<HashSet<_>>();
+        let mut active = self.active.lock().unwrap();
+        if *active != next {
+            std::mem::swap(&mut *active, &mut next);
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait(&self, disk: Option<&str>, token: &AtomicU64, generation: u64) -> bool {
+        if let Some(disk) = disk {
+            let mut active = self.active.lock().unwrap();
+            while active.contains(disk) && token.load(Ordering::Relaxed) == generation {
+                active = self
+                    .changed
+                    .wait_timeout(active, std::time::Duration::from_millis(30))
+                    .unwrap()
+                    .0;
+            }
+        }
+        token.load(Ordering::Relaxed) == generation
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn disk_for_path(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStringExt;
+    static MOUNTS: std::sync::OnceLock<Vec<(PathBuf, String)>> = std::sync::OnceLock::new();
+    let mounts = MOUNTS.get_or_init(|| {
+        let mut mounts = Vec::new();
+        for line in std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+        {
+            let mut fields = line.split_whitespace();
+            let Some(device) = fields.nth(2) else {
+                continue;
+            };
+            let Some(mountpoint) = fields.nth(1) else {
+                continue;
+            };
+            let raw = mountpoint.as_bytes();
+            let mut decoded = Vec::new();
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'\\'
+                    && i + 3 < raw.len()
+                    && let Ok(value) = u8::from_str_radix(&mountpoint[i + 1..i + 4], 8)
+                {
+                    decoded.push(value);
+                    i += 4;
+                } else {
+                    decoded.push(raw[i]);
+                    i += 1;
+                }
+            }
+            let disk = physical_block_device(PathBuf::from("/sys/dev/block").join(device), 0)
+                .unwrap_or_else(|| device.to_string());
+            mounts.push((PathBuf::from(std::ffi::OsString::from_vec(decoded)), disk));
+        }
+        mounts.sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
+        mounts
+    });
+    mounts
+        .iter()
+        .find(|(mount, _)| path.starts_with(mount))
+        .map(|(_, disk)| disk.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn physical_block_device(path: PathBuf, depth: usize) -> Option<String> {
+    if depth >= 8 {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    if let Ok(slaves) = std::fs::read_dir(path.join("slaves"))
+        && let Some(device) = slaves.filter_map(Result::ok).next()
+    {
+        return physical_block_device(device.path(), depth + 1);
+    }
+    let disk = if path.join("partition").is_file() {
+        path.parent()?
+    } else {
+        &path
+    };
+    Some(disk.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disk_for_path(_: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn scan_yields_only_for_the_matching_disk_and_can_be_cancelled() {
+    let priority = Arc::new(PreviewPriority::default());
+    priority.active.lock().unwrap().insert("hdd".into());
+    let token = Arc::new(AtomicU64::new(1));
+    assert!(priority.wait(Some("other"), &token, 1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| tx.send(priority.wait(Some("hdd"), &token, 1)).unwrap());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_millis(35)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        priority.set_paths(std::iter::empty());
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap());
+        thread.join().unwrap();
+    });
+    token.store(2, Ordering::Relaxed);
+    assert!(!priority.wait(Some("hdd"), &token, 1));
 }
