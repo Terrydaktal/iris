@@ -935,20 +935,45 @@ impl ImageViewer {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
+    fn activate_gallery_navigation_item(&mut self, index: usize) {
+        let path = if let Some(rows) = &self.gallery_navigation_semantic {
+            let Some(row) = rows.get(index) else { return };
+            let path = if row.is_video {
+                resolve_media_path(
+                    &get_db_roots(),
+                    &get_db_dir(),
+                    &row.file_name,
+                    row.timestamp_sec,
+                )
+                .ok()
+                .or_else(|| row.media_path.clone())
+            } else {
+                row.media_path.clone()
+            };
+            let Some(path) = path else { return };
+            self.db_filename_by_path
+                .insert(path.clone(), row.file_name.clone());
+            path
+        } else {
+            let paths = self
+                .gallery_navigation_paths
+                .as_ref()
+                .unwrap_or(&self.recursive_images);
+            let Some(path) = paths.get(index) else { return };
+            path.clone()
+        };
+        self.images = vec![path];
+        self.current_index = 0;
+        self.update_current_file_info();
+        self.update_side_panel_metadata_if_needed();
+    }
+
     pub(crate) fn next_image(&mut self) {
         if let Some(indices) = self.gallery_navigation_indices.clone() {
             if !indices.is_empty() {
                 self.gallery_navigation_position =
                     (self.gallery_navigation_position + 1) % indices.len();
-                let paths = self
-                    .gallery_navigation_paths
-                    .as_ref()
-                    .unwrap_or(&self.recursive_images);
-                let path = paths[indices[self.gallery_navigation_position]].clone();
-                self.images = vec![path];
-                self.current_index = 0;
-                self.update_current_file_info();
-                self.update_side_panel_metadata_if_needed();
+                self.activate_gallery_navigation_item(indices[self.gallery_navigation_position]);
             }
             return;
         }
@@ -971,15 +996,7 @@ impl ImageViewer {
                 } else {
                     self.gallery_navigation_position - 1
                 };
-                let paths = self
-                    .gallery_navigation_paths
-                    .as_ref()
-                    .unwrap_or(&self.recursive_images);
-                let path = paths[indices[self.gallery_navigation_position]].clone();
-                self.images = vec![path];
-                self.current_index = 0;
-                self.update_current_file_info();
-                self.update_side_panel_metadata_if_needed();
+                self.activate_gallery_navigation_item(indices[self.gallery_navigation_position]);
             }
             return;
         }

@@ -39,21 +39,29 @@ fn db_filename_for_search(
     None
 }
 
+fn attach_semantic_source_paths(mut rows: Vec<SearchResult>) -> Vec<SearchResult> {
+    let roots = get_db_roots();
+    for row in &mut rows {
+        row.media_path = resolve_source_path(&roots, &row.file_name).ok();
+    }
+    rows
+}
+
 impl ImageViewer {
-    pub(crate) fn replace_semantic_results(&mut self, rows: Vec<SearchResult>) {
-        self.semantic_results = rows;
+    pub(crate) fn replace_semantic_results(&mut self, rows: impl Into<Arc<[SearchResult]>>) {
+        self.semantic_results = rows.into();
         self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
         self.semantic_gallery_cache_key = None;
     }
 
     pub(crate) fn clear_semantic_results(&mut self) {
-        self.semantic_results.clear();
+        self.semantic_results = Arc::from([]);
         self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
         self.semantic_gallery_cache_key = None;
     }
 
     pub(crate) fn take_semantic_results(&mut self) -> Vec<SearchResult> {
-        let rows = std::mem::take(&mut self.semantic_results);
+        let rows = std::mem::take(&mut self.semantic_results).to_vec();
         self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
         self.semantic_gallery_cache_key = None;
         rows
@@ -107,7 +115,6 @@ impl ImageViewer {
         };
         let duplicate_date_index = indices.duplicate_date_index();
         let db_roots = get_db_roots();
-        let db_dir = get_db_dir();
         let order = self.semantic_result_order;
         let generation = self.semantic_date_sort_generation.wrapping_add(1);
         self.semantic_date_sort_generation = generation;
@@ -137,17 +144,6 @@ impl ImageViewer {
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("semantic_date_sort");
             let started = Instant::now();
-            for row in &mut rows {
-                if generation_token.load(std::sync::atomic::Ordering::Acquire) != generation {
-                    task.complete();
-                    return;
-                }
-                if row.media_path.is_none() {
-                    row.media_path =
-                        resolve_media_path(&db_roots, &db_dir, &row.file_name, row.timestamp_sec)
-                            .ok();
-                }
-            }
             let Some(oldest_duplicate_dates) = oldest_duplicate_timestamps(
                 &rows,
                 &duplicate_date_index,
@@ -215,17 +211,18 @@ impl ImageViewer {
             && left.semantic_result_order == right.semantic_result_order
             && left.semantic_mode == right.semantic_mode
             && left.semantic_results_mode == right.semantic_results_mode
-            && left.semantic_results.len() == right.semantic_results.len()
-            && left
-                .semantic_results
-                .iter()
-                .zip(&right.semantic_results)
-                .all(|(left, right)| {
-                    left.file_name == right.file_name
-                        && left.is_video == right.is_video
-                        && left.timestamp_sec.to_bits() == right.timestamp_sec.to_bits()
-                        && left.media_path == right.media_path
-                })
+            && (Arc::ptr_eq(&left.semantic_results, &right.semantic_results)
+                || left.semantic_results.len() == right.semantic_results.len()
+                    && left
+                        .semantic_results
+                        .iter()
+                        .zip(right.semantic_results.iter())
+                        .all(|(left, right)| {
+                            left.file_name == right.file_name
+                                && left.is_video == right.is_video
+                                && left.timestamp_sec.to_bits() == right.timestamp_sec.to_bits()
+                                && left.media_path == right.media_path
+                        }))
     }
 
     pub(crate) fn push_search_history(&mut self) {
@@ -260,6 +257,7 @@ impl ImageViewer {
             current_index: self.current_index,
             navigation_indices: self.gallery_navigation_indices.clone(),
             navigation_paths: self.gallery_navigation_paths.clone(),
+            navigation_semantic: self.gallery_navigation_semantic.clone(),
             navigation_position: self.gallery_navigation_position,
         });
     }
@@ -275,6 +273,7 @@ impl ImageViewer {
             .min(self.images.len().saturating_sub(1));
         self.gallery_navigation_indices = snapshot.navigation_indices;
         self.gallery_navigation_paths = snapshot.navigation_paths;
+        self.gallery_navigation_semantic = snapshot.navigation_semantic;
         self.gallery_navigation_position = snapshot.navigation_position;
         self.show_grid = false;
         self.back_target_is_gallery = true;
@@ -712,7 +711,7 @@ impl ImageViewer {
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Clip,
-                rows,
+                rows: attach_semantic_source_paths(rows),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
@@ -796,7 +795,7 @@ impl ImageViewer {
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Ocr,
-                rows,
+                rows: attach_semantic_source_paths(rows),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
@@ -892,7 +891,7 @@ impl ImageViewer {
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Clip,
-                rows,
+                rows: attach_semantic_source_paths(rows),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
@@ -1039,7 +1038,7 @@ impl ImageViewer {
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Clip,
-                rows,
+                rows: attach_semantic_source_paths(rows),
                 match_threshold: FACE_MATCH_MIN_SCORE,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
@@ -1087,6 +1086,9 @@ impl ImageViewer {
                 is_video,
                 ..
             } => {
+                if *is_video && !is_video_path(media_path) {
+                    return media_path.clone();
+                }
                 let resolved = self.resolve_actual_path(media_path);
                 if *is_video {
                     self.get_thumbnail_path(&resolved)

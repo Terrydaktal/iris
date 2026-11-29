@@ -84,16 +84,35 @@ impl ImageViewer {
         self.semantic_gallery_indices.clone()
     }
 
-    fn semantic_gallery_paths(&self, semantic_indices: &[usize]) -> Vec<(PathBuf, String)> {
-        semantic_indices
-            .iter()
-            .filter_map(|&index| self.semantic_results.get(index))
-            .filter_map(|item| {
-                item.media_path
-                    .as_ref()
-                    .map(|path| (path.clone(), item.file_name.clone()))
-            })
-            .collect()
+    fn gallery_copy_source(&self, item: &GalleryItem) -> PathBuf {
+        if item.is_video
+            && let Some(key) = &item.db_filename
+        {
+            if let Ok(path) =
+                resolve_media_path(&get_db_roots(), &get_db_dir(), key, item.timestamp_sec)
+            {
+                return path;
+            }
+        }
+        item.path.clone()
+    }
+
+    fn select_gallery_item(
+        &mut self,
+        item: GalleryItem,
+        position: usize,
+        semantic: bool,
+        indices: Arc<[usize]>,
+    ) {
+        if let Some(name) = item.db_filename {
+            self.db_filename_by_path.insert(item.path.clone(), name);
+        }
+        self.images = vec![item.path];
+        self.current_index = 0;
+        self.gallery_navigation_indices = Some(indices);
+        self.gallery_navigation_position = position;
+        self.gallery_navigation_paths = (!semantic).then(|| Arc::clone(&self.recursive_images));
+        self.gallery_navigation_semantic = semantic.then(|| Arc::clone(&self.semantic_results));
     }
 
     fn cached_gallery_indices(&mut self) -> Arc<[usize]> {
@@ -134,7 +153,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn refresh_gallery_navigation(&mut self) {
-        if self.gallery_navigation_indices.is_none() {
+        if self.gallery_navigation_indices.is_none() || self.gallery_navigation_semantic.is_some() {
             return;
         }
         let indices = self.cached_gallery_indices();
@@ -440,7 +459,7 @@ impl ImageViewer {
                     || (self.db_loading && is_active_semantic_search));
 
             // Cache indices between scan batches; only visible tiles request thumbnails.
-            let filtered_images = if search_pending {
+            let filtered_images = if search_pending || is_active_semantic_search {
                 Arc::from([])
             } else {
                 self.cached_gallery_indices()
@@ -533,8 +552,8 @@ impl ImageViewer {
                 ui.ctx().request_repaint();
             }
 
-                    let mut double_clicked_item: Option<GalleryItem> = None;
-                    let mut single_clicked_item: Option<GalleryItem> = None;
+                    let mut double_clicked_item: Option<(usize, GalleryItem)> = None;
+                    let mut single_clicked_item: Option<(usize, GalleryItem)> = None;
                     let mut clicked_similar: Option<PendingSearchRequest> = None;
                     let mut clicked_person: Option<PendingSearchRequest> = None;
                     let navigation_button_down = ui.input(|input| {
@@ -636,7 +655,7 @@ impl ImageViewer {
                                             ui.close();
                                         }
                                         if ui.button("📋 Copy image").clicked() {
-                                            let resolved_path = self.get_thumbnail_path(path);
+                                            let resolved_path = self.gallery_copy_source(item);
                                             if let Err(err) = copy_image_file_to_clipboard(&resolved_path) {
                                                 self.semantic_status = format!("Copy image failed: {err}");
                                             }
@@ -667,7 +686,7 @@ impl ImageViewer {
                                         if ui.button("Show most similar").clicked() {
                                             clicked_similar = Some(PendingSearchRequest::Similar {
                                                 db_file_name: item.db_filename.clone(),
-                                                media_path: path.clone(),
+                                                media_path: self.gallery_copy_source(item),
                                                 is_video: item.is_video,
                                                 timestamp_sec: item.timestamp_sec,
                                             });
@@ -676,7 +695,7 @@ impl ImageViewer {
                                         if ui.button("Show more of this person").clicked() {
                                             clicked_person = Some(PendingSearchRequest::Person {
                                                 db_file_name: item.db_filename.clone(),
-                                                media_path: path.clone(),
+                                                media_path: self.gallery_copy_source(item),
                                                 is_video: item.is_video,
                                             });
                                             ui.close();
@@ -891,9 +910,9 @@ impl ImageViewer {
                                         self.semantic_status =
                                             format!("{selected_count} media item(s) selected.");
                                     } else if response.double_clicked() {
-                                        double_clicked_item = Some(item.clone());
+                                        double_clicked_item = Some((item_idx, item.clone()));
                                     } else if response.clicked() {
-                                        single_clicked_item = Some(item.clone());
+                                        single_clicked_item = Some((item_idx, item.clone()));
                                     }
                         },
                     );
@@ -903,108 +922,37 @@ impl ImageViewer {
                         ui.input(|input| input.time),
                     );
 
-                    if let Some(item) = double_clicked_item {
-                        let path = item.path.clone();
-                        if let Some(db_name) = &item.db_filename {
-                            self.db_filename_by_path.insert(path.clone(), db_name.clone());
-                        }
-
+                    let navigation_indices = if is_active_semantic_search {
+                        &semantic_gallery_indices
+                    } else {
+                        &filtered_images
+                    };
+                    if let Some((position, item)) = double_clicked_item {
                         if item.is_video {
-                            let playback_path = if let Some(db_name) = &item.db_filename {
-                                let roots = get_db_roots();
-                                resolve_source_path(&roots, db_name)
-                                    .ok()
-                                    .unwrap_or_else(|| self.resolve_actual_path(&path))
-                            } else {
-                                self.resolve_actual_path(&path)
-                            };
+                            let playback_path = self.video_source_path_for_tile(&item.path, item.db_filename.as_deref());
                             self.open_video_in_mpv(&playback_path, Some(item.timestamp_sec));
                         } else {
-                            if is_active_semantic_search {
-                                let semantic_paths =
-                                    self.semantic_gallery_paths(&semantic_gallery_indices);
-                                for (path, db_name) in &semantic_paths {
-                                    self.db_filename_by_path
-                                        .insert(path.clone(), db_name.clone());
-                                }
-                                self.images = semantic_paths
-                                    .iter()
-                                    .map(|(path, _)| path.clone())
-                                    .collect();
-                                self.current_index =
-                                    self.images.iter().position(|p| p == &path).unwrap_or(0);
-                                self.gallery_navigation_indices = None;
-                                self.gallery_navigation_paths = None;
-                            } else if let Some(position) = filtered_images
-                                .iter()
-                                .position(|&index| self.recursive_images[index] == path)
-                            {
-                                if let Some(db_name) = self.resolve_db_filename(&path) {
-                                    self.db_filename_by_path.insert(path.clone(), db_name);
-                                }
-                                self.images = vec![path.clone()];
-                                self.current_index = 0;
-                                self.gallery_navigation_indices = Some(filtered_images.clone());
-                                self.gallery_navigation_paths = Some(Arc::clone(&self.recursive_images));
-                                self.gallery_navigation_position = position;
-                            }
-                        self.remember_gallery_image();
-                        self.show_grid = false;
-                        self.back_target_is_gallery = true;
-                        self.zoom = 1.0;
-                        self.offset = egui::Vec2::ZERO;
-                        self.update_current_file_info();
-                        self.update_side_panel_metadata_if_needed();
-                        ui.ctx().request_repaint();
+                            self.select_gallery_item(item, position, is_active_semantic_search, navigation_indices.clone());
+                            self.remember_gallery_image();
+                            self.show_grid = false;
+                            self.back_target_is_gallery = true;
+                            self.zoom = 1.0;
+                            self.offset = egui::Vec2::ZERO;
+                            self.update_current_file_info();
+                            self.update_side_panel_metadata_if_needed();
+                            ui.ctx().request_repaint();
                         }
                     }
 
-                    if let Some(item) = single_clicked_item {
-                        let path = item.path.clone();
-                        if is_active_semantic_search {
-                            let semantic_paths =
-                                self.semantic_gallery_paths(&semantic_gallery_indices);
-                            for (path, db_name) in &semantic_paths {
-                                self.db_filename_by_path
-                                    .insert(path.clone(), db_name.clone());
-                            }
-                            let active_paths: Vec<PathBuf> = semantic_paths
-                                .into_iter()
-                                .map(|(path, _)| path)
-                                .collect();
-                            if let Some(pos) = active_paths.iter().position(|p| p == &path) {
-                                self.images = active_paths;
-                                self.current_index = pos;
-                                self.gallery_navigation_indices = None;
-                                self.gallery_navigation_paths = None;
-                                self.update_current_file_info();
-                                if self.show_exif || self.side_panel_open_pending {
-                                    self.update_side_panel_metadata_if_needed();
-                                } else {
-                                    self.open_side_panel(ui.ctx(), SidePanelMode::Duplicates);
-                                }
-                                ui.ctx().request_repaint();
-                            }
-                        } else if let Some(pos) = filtered_images
-                            .iter()
-                            .position(|&index| self.recursive_images[index] == path)
-                        {
-                            if let Some(db_name) = self.resolve_db_filename(&path) {
-                                self.db_filename_by_path.insert(path.clone(), db_name);
-                            }
-                            self.images = vec![path.clone()];
-                            self.current_index = 0;
-                            self.gallery_navigation_indices = Some(filtered_images.clone());
-                            self.gallery_navigation_paths = Some(Arc::clone(&self.recursive_images));
-                            self.gallery_navigation_position = pos;
-                            self.update_current_file_info();
-                            if self.show_exif || self.side_panel_open_pending {
-                                self.update_side_panel_metadata_if_needed();
-                            } else {
-                                self.open_side_panel(ui.ctx(), SidePanelMode::Duplicates);
-                            }
-                            ui.ctx().request_repaint();
+                    if let Some((position, item)) = single_clicked_item {
+                        self.select_gallery_item(item, position, is_active_semantic_search, navigation_indices.clone());
+                        self.update_current_file_info();
+                        if self.show_exif || self.side_panel_open_pending {
+                            self.update_side_panel_metadata_if_needed();
+                        } else {
+                            self.open_side_panel(ui.ctx(), SidePanelMode::Duplicates);
                         }
+                        ui.ctx().request_repaint();
                     }
 
                     if let Some(request) = clicked_similar {

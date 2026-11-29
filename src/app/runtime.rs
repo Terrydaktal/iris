@@ -219,6 +219,7 @@ impl eframe::App for ImageViewer {
                     self.images = result.images;
                     self.gallery_navigation_indices = None;
                     self.gallery_navigation_paths = None;
+                    self.gallery_navigation_semantic = None;
                     self.gallery_navigation_position = 0;
                     self.current_index = current_path
                         .as_ref()
@@ -1508,32 +1509,9 @@ impl ImageViewer {
                     rows = collapse_sift_grouped_results(rows, &indices.sift_root_by_file);
                 }
                 let db_roots = get_db_roots();
-                let db_dir_buf = get_db_dir();
-                let db_dir = db_dir_buf.as_path();
-                if self.semantic_result_order == SemanticResultOrder::BestMatch {
-                    for row in &mut rows {
-                        row.media_path = resolve_media_path(
-                            &db_roots,
-                            db_dir,
-                            &row.file_name,
-                            row.timestamp_sec,
-                        )
-                        .ok();
-                        if let Some(path) = &row.media_path {
-                            self.db_filename_by_path
-                                .insert(path.clone(), row.file_name.clone());
-                        }
-                    }
-                }
                 if let Some(source) = source.as_mut() {
                     if source.media_path.is_none() {
-                        source.media_path = resolve_media_path(
-                            &db_roots,
-                            db_dir,
-                            &source.file_name,
-                            source.timestamp_sec,
-                        )
-                        .ok();
+                        source.media_path = resolve_source_path(&db_roots, &source.file_name).ok();
                     }
                     if let Some(source_path) = &source.media_path {
                         self.db_filename_by_path

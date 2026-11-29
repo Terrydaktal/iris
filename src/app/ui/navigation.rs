@@ -14,6 +14,7 @@ impl ImageViewer {
         self.gallery_filter_cache_key = None;
         self.gallery_navigation_indices = None;
         self.gallery_navigation_paths = None;
+        self.gallery_navigation_semantic = None;
         self.gallery_navigation_position = 0;
         self.grid_loading = true;
         self.recursive_images = Arc::new(Vec::new());
@@ -73,6 +74,7 @@ impl ImageViewer {
         self.clear_comparison_alignment();
         self.gallery_navigation_indices = None;
         self.gallery_navigation_paths = None;
+        self.gallery_navigation_semantic = None;
         self.gallery_navigation_position = 0;
         self.comparison_paths = None;
         self.comparison_view_states.clear();
@@ -159,6 +161,7 @@ impl ImageViewer {
         self.clear_comparison_alignment();
         self.gallery_navigation_indices = None;
         self.gallery_navigation_paths = None;
+        self.gallery_navigation_semantic = None;
         self.gallery_navigation_position = 0;
         self.compare_target = None;
         self.sift_pair_overlay = None;
