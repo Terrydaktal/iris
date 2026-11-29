@@ -154,17 +154,49 @@ def version_record(root, component, allocate=False):
 
 
 def cargo_inputs(root, manifest):
-    paths = {root / "APP-VERSION", Path(__file__).resolve(), manifest, manifest.parent / "src"}
+    # These declarations describe this helper's watches only. Independently
+    # emitted build-script watches and compiler depfiles retain their own origin.
+    roles = {}
+    priority = {"watch": 0, "version_metadata": 1, "configuration": 2, "build_logic": 3}
+
+    def add(path, role):
+        path = Path(os.path.abspath(path))
+        if path.exists() and priority[role] > priority.get(roles.get(path), -1):
+            roles[path] = role
+
+    add(root / "APP-VERSION", "version_metadata")
+    add(Path(__file__).resolve(), "build_logic")
+    for name in ("app_version.py", "app_version.rs", "app_version_runtime.rs"):
+        add(root / "build-support" / name, "build_logic")
     names = git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
     for name in names.split("\0"):
         if name:
             path = root / name
             if path.is_file():
-                paths.add(path)
-    for name in ("HEAD", "index", "refs", "packed-refs"):
+                add(path, "version_metadata")
+    # A fetch does not change HEAD's identity. Do not recursively watch all refs;
+    # use Git's worktree-aware paths. Missing standard watches make Cargo rerun
+    # every no-op build, so observe an existing current-ref parent when packed
+    # or unborn instead. Never substitute the whole refs/remote tree.
+    git_names = ["HEAD", "index", "packed-refs"]
+    try:
+        current_ref = git(root, "symbolic-ref", "--quiet", "HEAD")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:  # Detached HEAD is the only expected absence.
+            raise
+    else:
+        current_path = Path(
+            git(root, "rev-parse", "--path-format=absolute", "--git-path", current_ref)
+        )
+        if not current_path.exists():
+            parent = current_path.parent
+            while not parent.exists() and parent != parent.parent:
+                parent = parent.parent
+            add(parent, "version_metadata")
+        git_names.append(current_ref)
+    for name in git_names:
         path = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", name))
-        if path.exists():
-            paths.add(path)
+        add(path, "version_metadata")
     # Local path dependencies can relink this executable without editing its own source.
     import tomllib
 
@@ -176,8 +208,27 @@ def cargo_inputs(root, manifest):
             continue
         seen.add(path)
         data = tomllib.loads(path.read_text())
-        paths.add(path)
-        paths.add(path.parent / "src")
+        add(path, "configuration")
+        add(path.parent / "src", "watch")
+        package = data.get("package", {})
+        build = package.get("build", "build.rs")
+        if build is not False:
+            if build is True:
+                build = "build.rs"
+            if not isinstance(build, str) or not build:
+                raise ValueError("Cargo package build script must be a path or false")
+            add(path.parent / build, "build_logic")
+        for directory in [path.parent, *path.parent.parents]:
+            for name in (
+                "Cargo.lock",
+                ".cargo/config",
+                ".cargo/config.toml",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+            ):
+                add(directory / name, "configuration")
+            if (directory / ".git").exists():
+                break
         for section in ("dependencies", "build-dependencies"):
             dependencies = data.get(section, {})
             if section == "dependencies":
@@ -185,14 +236,32 @@ def cargo_inputs(root, manifest):
             for value in dependencies.values():
                 if isinstance(value, dict) and "path" in value:
                     pending.append((path.parent / value["path"] / "Cargo.toml").resolve())
-    return sorted(path for path in paths if path.exists())
+    return dict(sorted(roles.items()))
 
 
 def emit_cargo(root, manifest, record):
-    for path in cargo_inputs(root, manifest):
+    for path, role in cargo_inputs(root, manifest).items():
         if "\n" in str(path) or "\r" in str(path):
             raise ValueError("Cargo build input contains a newline")
         print(f"cargo:rerun-if-changed={path}")
+        print(
+            "cargo:program-metadata-input-v1="
+            + json.dumps({"path": str(path), "role": role}, separators=(",", ":"))
+        )
+    print(
+        "cargo:program-metadata-version-identity-v1="
+        + json.dumps(
+            {
+                "schema_version": 1,
+                "root": str(root),
+                "head": record["commit"],
+                "epoch": record["epoch"],
+                "commit_count": record["commit_count"],
+                "dirty": record["dirty"],
+            },
+            separators=(",", ":"),
+        )
+    )
     print("cargo:rerun-if-env-changed=APP_VERSION_PYTHON")
     values = {
         "APP_VERSION": record["version"],
