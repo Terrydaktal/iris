@@ -11,7 +11,6 @@ impl ImageViewer {
         let scan_generation = self.recursive_scan_generation;
         let scan_token = self.recursive_scan_token.clone();
         self.gallery_scan_generation = self.gallery_scan_generation.wrapping_add(1);
-        self.gallery_thumbnail_generation = self.gallery_thumbnail_generation.wrapping_add(1);
         self.gallery_filter_cache_key = None;
         self.gallery_navigation_indices = None;
         self.gallery_navigation_paths = None;
@@ -21,13 +20,8 @@ impl ImageViewer {
         self.recursive_video_indices.clear();
         self.applied_filename_query.clear();
         self.filename_search_results = None;
-        self.thumbnail_textures.clear();
-        self.thumbnail_loading.clear();
-        self.thumbnail_failed.clear();
-        self.thumbnail_retry_at.clear();
-        self.visible_thumbnail_paths.clear();
+        self.thumbnail_loader.clear();
         self.video_duration_cache.borrow_mut().clear();
-        self.video_duration_loading.borrow_mut().clear();
 
         let start_dir = if self.open_target_is_dir {
             self.open_target.clone()

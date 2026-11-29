@@ -491,10 +491,7 @@ impl ImageViewer {
         }
         let mut latest_revision = 0;
         for cache_path in &cache_paths {
-            self.thumbnail_textures.remove(cache_path.as_path());
-            self.thumbnail_failed.remove(cache_path.as_path());
-            self.thumbnail_retry_at.remove(cache_path.as_path());
-            self.thumbnail_loading.remove(cache_path.as_path());
+            self.thumbnail_loader.invalidate(cache_path);
             self.viewer_textures.remove(cache_path.as_path());
             self.viewer_texture_failed.remove(cache_path.as_path());
             self.viewer_texture_retry_at.remove(cache_path.as_path());

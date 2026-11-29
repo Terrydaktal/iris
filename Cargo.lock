@@ -3912,6 +3912,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "lancedb",
+ "libloading",
  "num_cpus",
  "ort",
  "raw-window-handle",

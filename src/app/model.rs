@@ -1,6 +1,6 @@
 use super::{
-    DesktopIntegration, DiagnosticState, ViewerDetail, ViewerPreview, ViewerSampling,
-    ViewerTexture, binary::FileChunk, metadata::VideoMetadata,
+    DesktopIntegration, DiagnosticState, ThumbnailLoader, ViewerDetail, ViewerPreview,
+    ViewerSampling, ViewerTexture, binary::FileChunk, metadata::VideoMetadata,
 };
 use anyhow::Result;
 use eframe::egui;
@@ -471,7 +471,6 @@ pub(crate) struct ImageViewer {
     pub(crate) recursive_rx: Option<Receiver<PathBuf>>,
     pub(crate) recursive_scan_token: Arc<AtomicU64>,
     pub(crate) recursive_scan_generation: u64,
-    pub(crate) gallery_thumbnail_generation: u64,
     pub(crate) back_target_is_gallery: bool,
     pub(crate) side_panel_mode: SidePanelMode,
     pub(crate) exif_search: String,
@@ -486,14 +485,7 @@ pub(crate) struct ImageViewer {
     pub(crate) current_dimensions: String,
     pub(crate) current_file_size: String,
     pub(crate) ctx_shared: Arc<Mutex<Option<egui::Context>>>,
-    pub(crate) thumbnail_textures: HashMap<PathBuf, egui::TextureHandle>,
-    pub(crate) visible_thumbnail_paths: HashSet<PathBuf>,
-    pub(crate) thumbnail_loading: HashSet<PathBuf>,
-    pub(crate) thumbnail_failed: HashSet<PathBuf>,
-    pub(crate) thumbnail_retry_at: HashMap<PathBuf, Instant>,
-    pub(crate) thumbnail_rx: std::sync::mpsc::Receiver<(u64, PathBuf, egui::ColorImage)>,
-    pub(crate) thumbnail_tx: std::sync::mpsc::Sender<(u64, PathBuf, egui::ColorImage)>,
-    pub(crate) thumbnail_active_threads: usize,
+    pub(crate) thumbnail_loader: ThumbnailLoader,
     pub(crate) viewer_textures: HashMap<PathBuf, ViewerTexture>,
     pub(crate) viewer_source_sizes: HashMap<PathBuf, [u32; 2]>,
     pub(crate) viewer_detail: ViewerDetail,
@@ -507,7 +499,8 @@ pub(crate) struct ImageViewer {
     pub(crate) viewer_texture_tx:
         std::sync::mpsc::Sender<(PathBuf, u64, Result<ViewerPreview, String>)>,
     pub(crate) video_duration_cache: std::cell::RefCell<HashMap<PathBuf, Option<VideoMetadata>>>,
-    pub(crate) video_duration_loading: std::cell::RefCell<HashSet<PathBuf>>,
+    pub(crate) video_duration_requests: std::cell::RefCell<Vec<PathBuf>>,
+    pub(crate) video_duration_loading: Option<(PathBuf, Arc<std::sync::atomic::AtomicBool>)>,
     pub(crate) video_duration_rx: std::sync::mpsc::Receiver<(PathBuf, Option<VideoMetadata>)>,
     pub(crate) video_duration_tx: std::sync::mpsc::Sender<(PathBuf, Option<VideoMetadata>)>,
     pub(crate) db_loaded: bool,

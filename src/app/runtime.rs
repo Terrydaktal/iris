@@ -1,96 +1,5 @@
 use super::*;
 
-const MAX_THUMBNAIL_TEXTURES: usize = 512;
-
-fn trim_thumbnail_textures(
-    textures: &mut HashMap<PathBuf, egui::TextureHandle>,
-    retained_paths: &HashSet<PathBuf>,
-) {
-    let mut remaining = textures.len().saturating_sub(MAX_THUMBNAIL_TEXTURES);
-    if remaining == 0 {
-        return;
-    }
-    // Visible textures must survive even when the viewport exceeds the cache target.
-    textures.retain(|path, _| {
-        if remaining > 0 && !retained_paths.contains(path) {
-            remaining -= 1;
-            false
-        } else {
-            true
-        }
-    });
-}
-
-#[cfg(test)]
-mod thumbnail_cache_tests {
-    use super::*;
-
-    fn texture(ctx: &egui::Context, path: &Path) -> egui::TextureHandle {
-        ctx.load_texture(
-            path.to_string_lossy(),
-            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
-            egui::TextureOptions::default(),
-        )
-    }
-
-    #[test]
-    fn gallery_scroll_preserves_loaded_sidebar_textures_under_cache_pressure() {
-        let ctx = egui::Context::default();
-        let mut textures = HashMap::new();
-        let sidebar_paths: HashSet<PathBuf> = (0..4)
-            .map(|index| PathBuf::from(format!("sidebar/{index}.jpg")))
-            .collect();
-        let sidebar_ids: HashMap<_, _> = sidebar_paths
-            .iter()
-            .map(|path| {
-                let texture = texture(&ctx, path);
-                let id = texture.id();
-                textures.insert(path.clone(), texture);
-                (path.clone(), id)
-            })
-            .collect();
-        for index in 0..MAX_THUMBNAIL_TEXTURES {
-            let path = PathBuf::from(format!("old/{index}.jpg"));
-            textures.insert(path.clone(), texture(&ctx, &path));
-        }
-
-        for scroll in 0..40 {
-            let mut visible_paths = sidebar_paths.clone();
-            for index in 0..32 {
-                let path = PathBuf::from(format!("gallery/{scroll}/{index}.jpg"));
-                textures.insert(path.clone(), texture(&ctx, &path));
-                visible_paths.insert(path);
-            }
-            trim_thumbnail_textures(&mut textures, &visible_paths);
-            assert_eq!(textures.len(), MAX_THUMBNAIL_TEXTURES);
-            for path in &visible_paths {
-                assert!(textures.contains_key(path), "visible texture was evicted");
-            }
-            for (path, id) in &sidebar_ids {
-                assert_eq!(textures[path].id(), *id, "sidebar texture was reloaded");
-            }
-        }
-    }
-
-    #[test]
-    fn thumbnail_cache_keeps_large_visible_grids_then_reclaims_hidden_textures() {
-        let ctx = egui::Context::default();
-        let mut textures = HashMap::new();
-        let visible_paths: HashSet<_> = (0..MAX_THUMBNAIL_TEXTURES + 40)
-            .map(|index| {
-                let path = PathBuf::from(format!("visible/{index}.jpg"));
-                textures.insert(path.clone(), texture(&ctx, &path));
-                path
-            })
-            .collect();
-        trim_thumbnail_textures(&mut textures, &visible_paths);
-        assert_eq!(textures.len(), visible_paths.len());
-
-        trim_thumbnail_textures(&mut textures, &HashSet::new());
-        assert_eq!(textures.len(), MAX_THUMBNAIL_TEXTURES);
-    }
-}
-
 impl eframe::App for ImageViewer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Err(error) = self.desktop.poll() {
@@ -109,7 +18,8 @@ impl eframe::App for ImageViewer {
         } else {
             "viewer"
         };
-        let background_active = self.thumbnail_active_threads
+        let thumbnail_active = self.thumbnail_loader.in_flight();
+        let background_active = thumbnail_active
             + usize::from(self.db_loading)
             + usize::from(self.metadata_loading)
             + usize::from(self.flat_refresh_in_flight)
@@ -120,7 +30,7 @@ impl eframe::App for ImageViewer {
         self.diagnostics.heartbeat(
             ui_state,
             background_active,
-            self.thumbnail_active_threads,
+            thumbnail_active,
             self.db_loaded,
             self.grid_loading || self.flat_loading,
         );
@@ -168,29 +78,7 @@ impl eframe::App for ImageViewer {
             }
         }
 
-        while let Ok((thumbnail_generation, path, color_image)) = self.thumbnail_rx.try_recv() {
-            self.thumbnail_active_threads = self.thumbnail_active_threads.saturating_sub(1);
-            if thumbnail_generation != self.gallery_thumbnail_generation {
-                continue;
-            }
-            if color_image.size[0] == 0 {
-                self.thumbnail_failed.insert(path.clone());
-                self.thumbnail_retry_at
-                    .insert(path.clone(), Instant::now() + Duration::from_secs(2));
-            } else {
-                self.thumbnail_failed.remove(&path);
-                self.thumbnail_retry_at.remove(&path);
-                let texture = ctx.load_texture(
-                    path.to_string_lossy(),
-                    color_image,
-                    egui::TextureOptions::default(),
-                );
-                self.thumbnail_textures.insert(path.clone(), texture);
-            }
-            self.thumbnail_loading.remove(&path);
-            ctx.request_repaint();
-        }
-        self.visible_thumbnail_paths.clear();
+        self.thumbnail_loader.begin_frame(ctx);
 
         while let Ok((path, revision, result)) = self.viewer_texture_rx.try_recv() {
             let current_revision = self
@@ -238,10 +126,15 @@ impl eframe::App for ImageViewer {
         }
 
         while let Ok((path, metadata)) = self.video_duration_rx.try_recv() {
-            self.video_duration_loading.borrow_mut().remove(&path);
-            self.video_duration_cache
-                .borrow_mut()
-                .insert(path, metadata);
+            if self
+                .video_duration_loading
+                .take()
+                .is_some_and(|(_, cancelled)| !cancelled.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                self.video_duration_cache
+                    .borrow_mut()
+                    .insert(path, metadata);
+            }
             ctx.request_repaint();
         }
 
@@ -463,7 +356,8 @@ impl eframe::App for ImageViewer {
 
         if self.show_home_page {
             self.show_home_page_view(ctx);
-            self.trim_thumbnail_texture_cache();
+            self.thumbnail_loader.reset_gallery_scroll();
+            self.load_visible_previews(ctx);
             return;
         }
 
@@ -792,7 +686,7 @@ impl eframe::App for ImageViewer {
                                     let member_is_video = is_video_path(Path::new(member))
                                         || source_path_opt.as_ref().is_some_and(|p| is_video_path(p));
                                     let res_size_str = source_path_opt.as_ref()
-                                        .map(|p| self.get_duplicate_media_info(p, member_is_video, ctx))
+                                        .map(|p| self.get_duplicate_media_info(p, member_is_video))
                                         .unwrap_or_else(|| "n/a".to_string());
                                     let sift_str = if sift_members.len() <= 1 && member == &filename {
                                         "SIFT: no grouped match".to_string()
@@ -881,7 +775,7 @@ impl eframe::App for ImageViewer {
                                                 // Left: Thumbnail preview (use preview_path for video stills)
                                                 let thumb_path = preview_path_opt.as_ref().or(source_path_opt.as_ref());
                                                 if let Some(t_path) = thumb_path {
-                                                    self.draw_thumbnail_async(ui, t_path, side_thumb);
+                                                    self.draw_thumbnail_async(ui, t_path, member, side_thumb);
                                                 } else {
                                                     let (rect, _) = ui.allocate_exact_size(
                                                         egui::vec2(side_thumb, side_thumb),
@@ -1000,7 +894,7 @@ impl eframe::App for ImageViewer {
                                                             || is_video_path(Path::new(&item.file_name))
                                                             || source_path_opt.as_ref().is_some_and(|p| is_video_path(p));
                                                         let res_size_str = source_path_opt.as_ref()
-                                                            .map(|p| self.get_duplicate_media_info(p, item_is_video, ctx))
+                                                            .map(|p| self.get_duplicate_media_info(p, item_is_video))
                                                             .unwrap_or_else(|| "n/a".to_string());
                                                         let item_has_clip = clip_embedded_files.contains(&item.file_name);
                                                         let item_has_ocr = ocr_embedded_files.contains(&item.file_name);
@@ -1016,7 +910,7 @@ impl eframe::App for ImageViewer {
                                                                 // Left: Thumbnail preview (use preview_path for video stills)
                                                                 let thumb_path = preview_path_opt.as_ref().or(source_path_opt.as_ref());
                                                                 if let Some(t_path) = thumb_path {
-                                                                    self.draw_thumbnail_async(ui, t_path, side_thumb);
+                                                                    self.draw_thumbnail_async(ui, t_path, &item.file_name, side_thumb);
                                                                 } else {
                                                                     let (rect, _) = ui.allocate_exact_size(
                                                                         egui::vec2(side_thumb, side_thumb),
@@ -1546,7 +1440,10 @@ impl eframe::App for ImageViewer {
             }
         });
 
-        self.trim_thumbnail_texture_cache();
+        if !self.show_grid {
+            self.thumbnail_loader.reset_gallery_scroll();
+        }
+        self.load_visible_previews(ctx);
         if self.flat_loading || self.grid_loading || self.sift_align_all_running {
             ctx.request_repaint();
         }
@@ -1554,18 +1451,9 @@ impl eframe::App for ImageViewer {
 }
 
 impl ImageViewer {
-    fn trim_thumbnail_texture_cache(&mut self) {
-        if self.thumbnail_textures.len() <= MAX_THUMBNAIL_TEXTURES {
-            return;
-        }
-        let mut retained_paths = self.visible_thumbnail_paths.clone();
-        if let Some(path) = self.images.get(self.current_index) {
-            retained_paths.insert(path.clone());
-            if let Some(still) = self.video_still_cache.borrow().get(path) {
-                retained_paths.insert(still.clone());
-            }
-        }
-        trim_thumbnail_textures(&mut self.thumbnail_textures, &retained_paths);
+    fn load_visible_previews(&mut self, ctx: &egui::Context) {
+        let thumbnails_pending = self.thumbnail_loader.load_visible(ctx, &self.diagnostics);
+        self.load_visible_video_metadata(ctx, thumbnails_pending);
     }
 
     fn poll_filename_search(&mut self, ctx: &egui::Context) {

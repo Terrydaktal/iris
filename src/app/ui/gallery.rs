@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Clone)]
+struct GalleryItem {
+    path: PathBuf,
+    is_video: bool,
+    score_label: Option<String>,
+    timestamp_sec: f32,
+    db_filename: Option<String>,
+}
+
 fn semantic_gallery_indices_for_results(results: &[SearchResult], video_only: bool) -> Vec<usize> {
     let mut seen_paths: HashSet<&Path> = HashSet::new();
     results
@@ -22,7 +31,7 @@ fn show_gallery_rows(
     num_items: usize,
     scroll_source: egui::scroll_area::ScrollSource,
     mut show_tile: impl FnMut(&mut egui::Ui, usize, egui::Rect),
-) {
+) -> egui::scroll_area::ScrollAreaOutput<()> {
     let scroll = ui.spacing().scroll;
     let scrollbar_width = scroll
         .allocated_width()
@@ -58,7 +67,7 @@ fn show_gallery_rows(
                     show_tile(ui, item_idx, rect);
                 }
             }
-        });
+        })
 }
 
 impl ImageViewer {
@@ -174,14 +183,6 @@ impl ImageViewer {
                     });
                 }
             }
-        }
-        #[derive(Clone)]
-        struct GalleryItem {
-            path: PathBuf,
-            is_video: bool,
-            score_label: Option<String>,
-            timestamp_sec: f32,
-            db_filename: Option<String>,
         }
 
         ui.vertical(|ui| {
@@ -546,7 +547,7 @@ impl ImageViewer {
                         egui::scroll_area::ScrollSource::ALL
                     };
 
-                    show_gallery_rows(
+                    let scroll = show_gallery_rows(
                         ui,
                         viewport_width,
                         self.gallery_thumbnail_scale,
@@ -602,7 +603,7 @@ impl ImageViewer {
                                         let global_idx = filtered_images[item_idx];
                                         let p = &self.recursive_images[global_idx];
                                         let is_vid = is_video_path(p);
-                                        let db_name = self.resolve_db_filename(p);
+                                        let db_name = self.gallery_db_filename(p);
                                         temp_item = GalleryItem {
                                             path: p.clone(),
                                             is_video: is_vid,
@@ -717,78 +718,25 @@ impl ImageViewer {
                                         .inner_margin(0.0)
                                         .corner_radius(6.0)
                                         .show(&mut child_ui, |ui| {
-                                            let resolved_path = self.get_thumbnail_path(path);
-                                            self.visible_thumbnail_paths
-                                                .insert(resolved_path.clone());
-                                            if self.thumbnail_failed.contains(&resolved_path)
-                                                && !is_video_path(&resolved_path)
-                                                && self
-                                                    .thumbnail_retry_at
-                                                    .get(&resolved_path)
-                                                    .is_none_or(|retry_at| Instant::now() >= *retry_at)
-                                            {
-                                                self.thumbnail_failed.remove(&resolved_path);
-                                                self.thumbnail_retry_at.remove(&resolved_path);
-                                            }
-                                            if let Some(texture) = self.thumbnail_textures.get(&resolved_path) {
-                                                ui.centered_and_justified(|ui| {
-                                                    ui.add(
-                                                        egui::Image::from_texture(texture)
-                                                            .max_size(egui::vec2(tile_width, tile_height))
-                                                            .maintain_aspect_ratio(false)
-                                                    );
-                                                });
-                                            } else if self.thumbnail_failed.contains(&resolved_path) {
-                                                ui.vertical_centered(|ui| {
-                                                    ui.add_space(55.0 * tile_scale);
-                                                    if is_video_path(path) {
-                                                        ui.weak("📹 Video");
-                                                    } else {
-                                                        ui.weak("⚠️ Failed");
-                                                    }
-                                                });
-                                            } else {
-                                                ui.vertical_centered(|ui| {
-                                                    ui.add_space(60.0 * tile_scale);
-                                                    ui.add(egui::Spinner::new().size(20.0 * tile_scale));
-                                                });
-
-                                                let max_threads = Self::thumbnail_worker_limit(&resolved_path);
-                                                if !self.thumbnail_loading.contains(&resolved_path) && self.thumbnail_active_threads < max_threads {
-                                                    self.thumbnail_loading.insert(resolved_path.clone());
-                                                    self.thumbnail_active_threads += 1;
-                                                    let path_clone = resolved_path.clone();
-                                                    let thumbnail_generation =
-                                                        self.gallery_thumbnail_generation;
-                                                    let tx_clone = self.thumbnail_tx.clone();
-                                                    let ctx_clone = ui.ctx().clone();
-                                                    let diagnostics = self.diagnostics.clone();
-                                                    rayon::spawn(move || {
-                                                        let task = diagnostics.task_guard("gallery_thumbnail_decode");
-                                                        if let Ok(color_img) =
-                                                            Self::load_thumbnail_color_image(
-                                                                &path_clone,
-                                                                260,
-                                                                320,
-                                                                true,
-                                                            )
-                                                        {
-                                                            let _ = tx_clone.send((
-                                                                thumbnail_generation,
-                                                                path_clone,
-                                                                color_img,
-                                                            ));
-                                                            ctx_clone.request_repaint();
-                                                        } else {
-                                                            let empty_img = egui::ColorImage::new([0, 0], Vec::new());
-                                                            let _ = tx_clone.send((
-                                                                thumbnail_generation,
-                                                                path_clone,
-                                                                empty_img,
-                                                            ));
-                                                            ctx_clone.request_repaint();
-                                                        }
-                                                        task.complete();
+                                            match self.thumbnail_loader.tile(
+                                                path, item.db_filename.as_deref(), item.timestamp_sec,
+                                                egui::vec2(tile_width, tile_height), ThumbnailStyle::Gallery, None, ctx,
+                                            ) {
+                                                PreviewTile::Ready(texture) => {
+                                                    ui.painter().image(texture.id(), rect,
+                                                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                                        egui::Color32::WHITE);
+                                                }
+                                                PreviewTile::Failed => {
+                                                    ui.vertical_centered(|ui| {
+                                                        ui.add_space(55.0 * tile_scale);
+                                                        ui.weak(if item.is_video { "📹 Video" } else { "⚠️ Failed" });
+                                                    });
+                                                }
+                                                PreviewTile::Loading => {
+                                                    ui.vertical_centered(|ui| {
+                                                        ui.add_space(60.0 * tile_scale);
+                                                        ui.add(egui::Spinner::new().size(20.0 * tile_scale));
                                                     });
                                                 }
                                             }
@@ -880,7 +828,7 @@ impl ImageViewer {
                                             item.db_filename.as_deref(),
                                         );
                                         let badge_text = self
-                                            .cached_video_metadata(&video_source_path, ctx)
+                                            .cached_video_metadata(&video_source_path)
                                             .and_then(|metadata| metadata.duration_sec)
                                             .map(|duration| format!("📹 {}", format_video_duration(duration)))
                                             .unwrap_or_else(|| "📹 Video".to_string());
@@ -948,6 +896,11 @@ impl ImageViewer {
                                         single_clicked_item = Some(item.clone());
                                     }
                         },
+                    );
+                    self.thumbnail_loader.observe_gallery_scroll(
+                        scroll.state.offset.y,
+                        scroll.inner_rect.height(),
+                        ui.input(|input| input.time),
                     );
 
                     if let Some(item) = double_clicked_item {

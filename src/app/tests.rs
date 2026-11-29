@@ -192,8 +192,8 @@ fn ffmpeg_extracts_thumbnail_for_unindexed_video() {
         .expect("run ffmpeg test fixture generation");
     assert!(status.success(), "ffmpeg should create the test video");
 
-    let thumbnail =
-        load_video_thumbnail(&video_path, 32, 32, true).expect("extract video thumbnail");
+    let thumbnail = load_video_thumbnail(&video_path, 0.0, 32, 32, true, None)
+        .expect("extract video thumbnail");
     assert_eq!((thumbnail.width(), thumbnail.height()), (32, 32));
 
     let _ = std::fs::remove_file(video_path);

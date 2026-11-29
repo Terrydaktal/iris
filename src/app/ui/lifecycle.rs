@@ -75,8 +75,6 @@ impl ImageViewer {
             });
         }
 
-        let (thumbnail_tx, thumbnail_rx) =
-            std::sync::mpsc::channel::<(u64, PathBuf, egui::ColorImage)>();
         let (viewer_texture_tx, viewer_texture_rx) =
             std::sync::mpsc::channel::<(PathBuf, u64, Result<ViewerPreview, String>)>();
         let (video_duration_tx, video_duration_rx) =
@@ -131,7 +129,6 @@ impl ImageViewer {
             recursive_rx: None,
             recursive_scan_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             recursive_scan_generation: 0,
-            gallery_thumbnail_generation: 0,
             back_target_is_gallery: false,
             side_panel_mode: SidePanelMode::Layout,
             exif_search: String::new(),
@@ -146,14 +143,7 @@ impl ImageViewer {
             current_dimensions: String::new(),
             current_file_size: String::new(),
             ctx_shared,
-            thumbnail_textures: std::collections::HashMap::new(),
-            visible_thumbnail_paths: HashSet::new(),
-            thumbnail_loading: std::collections::HashSet::new(),
-            thumbnail_failed: std::collections::HashSet::new(),
-            thumbnail_retry_at: HashMap::new(),
-            thumbnail_rx,
-            thumbnail_tx,
-            thumbnail_active_threads: 0,
+            thumbnail_loader: ThumbnailLoader::default(),
             viewer_textures: HashMap::new(),
             viewer_source_sizes: HashMap::new(),
             viewer_detail: ViewerDetail::default(),
@@ -165,7 +155,8 @@ impl ImageViewer {
             viewer_texture_rx,
             viewer_texture_tx,
             video_duration_cache: std::cell::RefCell::new(HashMap::new()),
-            video_duration_loading: std::cell::RefCell::new(HashSet::new()),
+            video_duration_requests: std::cell::RefCell::new(Vec::new()),
+            video_duration_loading: None,
             video_duration_rx,
             video_duration_tx,
 
@@ -430,6 +421,7 @@ impl ImageViewer {
                     indices.basename_to_db_filename = Arc::new(basename_to_db_filename);
                 }
                 self.db_supplemental_loaded = true;
+                self.thumbnail_loader.refresh_index();
                 self.db_supplemental_loading = false;
                 if self.semantic_status.starts_with("CLIP ready.") {
                     self.semantic_status =

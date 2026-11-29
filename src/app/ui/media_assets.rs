@@ -7,38 +7,7 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn thumbnail_worker_limit(path: &Path) -> usize {
-        if is_video_path(path) {
-            // Video thumbnails each launch a decoder. Keep HDD seeks and process
-            // pressure bounded when a directory contains many unindexed videos.
-            4
-        } else {
-            num_cpus::get().max(4)
-        }
-    }
-
-    pub(crate) fn load_thumbnail_color_image(
-        path: &Path,
-        width: u32,
-        height: u32,
-        fill: bool,
-    ) -> Result<egui::ColorImage, String> {
-        let image = if is_video_path(path) {
-            load_video_thumbnail(path, width, height, fill)?
-        } else {
-            image::open(path).map_err(|error| format!("{}: {error}", path.display()))?
-        };
-        let thumbnail = if fill {
-            image.resize_to_fill(width, height, image::imageops::FilterType::Triangle)
-        } else {
-            image.thumbnail(width, height)
-        };
-        let size = [thumbnail.width() as usize, thumbnail.height() as usize];
-        let pixels = thumbnail.to_rgba8().into_raw();
-        Ok(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
-    }
-
-    pub(crate) fn get_db_filename_from_path(&self, path: &Path) -> Option<String> {
+    fn mapped_db_filename(&self, path: &Path) -> Option<String> {
         let roots = get_db_roots();
         let path_norm = path.to_string_lossy().replace('\\', "/");
 
@@ -71,6 +40,13 @@ impl ImageViewer {
             }
         }
 
+        None
+    }
+
+    pub(crate) fn get_db_filename_from_path(&self, path: &Path) -> Option<String> {
+        if let Some(name) = self.mapped_db_filename(path) {
+            return Some(name);
+        }
         // Tertiary: basename lookup in loaded index.
         // Only use this for non-existing/virtual paths (e.g. synthesized preview references).
         // For real existing full paths outside mapped roots, basename matching is too ambiguous.
@@ -87,6 +63,20 @@ impl ImageViewer {
             }
         }
         None
+    }
+
+    pub(crate) fn gallery_db_filename(&self, path: &Path) -> Option<String> {
+        self.db_filename_by_path
+            .get(path)
+            .cloned()
+            .or_else(|| self.db_filename_cache.borrow().get(path).cloned())
+            .or_else(|| {
+                let name = self.mapped_db_filename(path)?;
+                self.db_filename_cache
+                    .borrow_mut()
+                    .insert(path.to_path_buf(), name.clone());
+                Some(name)
+            })
     }
 
     /// Look up the database filename for a given filesystem path.
@@ -171,35 +161,57 @@ impl ImageViewer {
                 return source;
             }
         }
-        self.resolve_actual_path(path)
+        path.to_path_buf()
     }
 
-    pub(crate) fn cached_video_metadata(
-        &self,
-        path: &Path,
-        ctx: &egui::Context,
-    ) -> Option<VideoMetadata> {
+    pub(crate) fn cached_video_metadata(&self, path: &Path) -> Option<VideoMetadata> {
         if let Some(metadata) = self.video_duration_cache.borrow().get(path) {
             return *metadata;
         }
-        if self
-            .video_duration_loading
+        self.video_duration_requests
             .borrow_mut()
-            .insert(path.to_path_buf())
-        {
-            let path_clone = path.to_path_buf();
-            let tx = self.video_duration_tx.clone();
-            let ctx_clone = ctx.clone();
-            let diagnostics = self.diagnostics.clone();
-            rayon::spawn(move || {
-                let task = diagnostics.task_guard("video_metadata_probe");
-                let metadata = load_video_metadata(&path_clone);
-                let _ = tx.send((path_clone, metadata));
-                ctx_clone.request_repaint();
-                task.complete();
-            });
-        }
+            .push(path.to_path_buf());
         None
+    }
+
+    pub(crate) fn load_visible_video_metadata(
+        &mut self,
+        ctx: &egui::Context,
+        thumbnails_pending: bool,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let requests = self.video_duration_requests.get_mut();
+        if let Some((path, cancelled)) = &self.video_duration_loading {
+            if thumbnails_pending || !requests.contains(path) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            requests.clear();
+            return;
+        }
+        // Only once the visible tiles are ready; an unrelated ffprobe must not hold up a jump.
+        let path = (!thumbnails_pending)
+            .then(|| requests.first().cloned())
+            .flatten();
+        requests.clear();
+        let Some(path) = path else { return };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.video_duration_loading = Some((path.clone(), Arc::clone(&cancelled)));
+        let tx = self.video_duration_tx.clone();
+        let ctx = ctx.clone();
+        let diagnostics = self.diagnostics.clone();
+        crate::app::thumbnails::spawn_preview_io(move || {
+            let task = diagnostics.task_guard("video_metadata_probe");
+            let metadata = if cancelled.load(Ordering::Relaxed) {
+                None
+            } else {
+                load_video_metadata(&path, Some(&cancelled))
+            };
+            task.complete();
+            if tx.send((path, metadata)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub(crate) fn get_file_resolution_and_size(&self, path: &Path) -> String {
@@ -213,17 +225,12 @@ impl ImageViewer {
         result
     }
 
-    pub(crate) fn get_duplicate_media_info(
-        &self,
-        path: &Path,
-        is_video: bool,
-        ctx: &egui::Context,
-    ) -> String {
+    pub(crate) fn get_duplicate_media_info(&self, path: &Path, is_video: bool) -> String {
         if !is_video {
             return self.get_file_resolution_and_size(path);
         }
         let size_modified = file_size_and_modified(path);
-        let metadata = self.cached_video_metadata(path, ctx);
+        let metadata = self.cached_video_metadata(path);
         let duration = metadata
             .and_then(|metadata| metadata.duration_sec)
             .map(format_video_duration)
@@ -237,77 +244,52 @@ impl ImageViewer {
         format!("{} | {} | {}", duration, resolution, size_modified)
     }
 
-    pub(crate) fn draw_thumbnail_async(&mut self, ui: &mut egui::Ui, path: &Path, side_thumb: f32) {
-        let resolved_path = self.get_thumbnail_path(path);
-        if let Some(texture) = self.thumbnail_textures.get(&resolved_path) {
-            let response = ui.add(
-                egui::Image::from_texture(texture)
-                    .max_size(egui::vec2(side_thumb, side_thumb))
-                    .maintain_aspect_ratio(true),
-            );
-            if ui.is_rect_visible(response.rect) {
-                self.visible_thumbnail_paths.insert(resolved_path);
-            }
-            return;
-        }
-
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(side_thumb, side_thumb), egui::Sense::hover());
+    pub(crate) fn draw_thumbnail_async(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        file_name: &str,
+        side_thumb: f32,
+    ) {
+        let points = egui::Vec2::splat(side_thumb);
+        let (rect, _) = ui.allocate_exact_size(points, egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
-        self.visible_thumbnail_paths.insert(resolved_path.clone());
-        if self.thumbnail_failed.contains(&resolved_path) {
-            ui.painter()
-                .rect_filled(rect, 4.0, egui::Color32::from_gray(30));
-            let text = if is_video_path(path) {
-                "📹 Video"
-            } else {
-                "⚠️ Error"
-            };
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(10.0),
-                egui::Color32::GRAY,
-            );
-        } else {
-            ui.painter()
-                .rect_filled(rect, 4.0, egui::Color32::from_gray(40));
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "⏳ Loading",
-                egui::FontId::proportional(10.0),
-                egui::Color32::GRAY,
-            );
-
-            let max_threads = Self::thumbnail_worker_limit(&resolved_path);
-            if !self.thumbnail_loading.contains(&resolved_path)
-                && self.thumbnail_active_threads < max_threads
-            {
-                self.thumbnail_loading.insert(resolved_path.to_path_buf());
-                self.thumbnail_active_threads += 1;
-                let path_clone = resolved_path.to_path_buf();
-                let thumbnail_generation = self.gallery_thumbnail_generation;
-                let tx_clone = self.thumbnail_tx.clone();
-                let ctx_clone = ui.ctx().clone();
-                let diagnostics = self.diagnostics.clone();
-                rayon::spawn(move || {
-                    let task = diagnostics.task_guard("sidebar_thumbnail_decode");
-                    if let Ok(color_img) =
-                        Self::load_thumbnail_color_image(&path_clone, 128, 128, false)
-                    {
-                        let _ = tx_clone.send((thumbnail_generation, path_clone, color_img));
-                        ctx_clone.request_repaint();
-                    } else {
-                        let empty_img = egui::ColorImage::new([0, 0], Vec::new());
-                        let _ = tx_clone.send((thumbnail_generation, path_clone, empty_img));
-                        ctx_clone.request_repaint();
-                    }
-                    task.complete();
-                });
+        match self.thumbnail_loader.tile(
+            path,
+            Some(file_name),
+            0.0,
+            points,
+            ThumbnailStyle::Sidebar,
+            None,
+            ui.ctx(),
+        ) {
+            PreviewTile::Ready(texture) => {
+                let aspect = texture.size_vec2();
+                let size = aspect * (side_thumb / aspect.max_elem());
+                ui.painter().image(
+                    texture.id(),
+                    egui::Rect::from_center_size(rect.center(), size),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            state => {
+                ui.painter()
+                    .rect_filled(rect, 4.0, egui::Color32::from_gray(40));
+                let text = match state {
+                    PreviewTile::Failed if is_video_path(path) => "Video",
+                    PreviewTile::Failed => "Error",
+                    _ => "Loading",
+                };
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(10.0),
+                    egui::Color32::GRAY,
+                );
             }
         }
     }

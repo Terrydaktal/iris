@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,7 +82,15 @@ pub(crate) fn run_metadata_worker(
     }
 }
 
-fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
+fn command_output_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> std::io::Result<Output> {
+    let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
     let stdout = child
@@ -113,11 +122,15 @@ fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::
                 stderr: stderr_reader.join().unwrap_or_default(),
             });
         }
-        if Instant::now() >= deadline {
+        let cancelled = is_cancelled();
+        if cancelled || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
+            if cancelled {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "metadata command timed out",
@@ -261,9 +274,11 @@ pub(crate) fn resolve_ffmpeg_path() -> Option<PathBuf> {
 
 pub(crate) fn load_video_thumbnail(
     path: &Path,
+    timestamp: f64,
     width: u32,
     height: u32,
     fill: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<image::DynamicImage, String> {
     let ffmpeg_path = resolve_ffmpeg_path()
         .ok_or_else(|| "ffmpeg was not found; set IRIS_FFMPEG or install ffmpeg".to_string())?;
@@ -277,15 +292,9 @@ pub(crate) fn load_video_thumbnail(
 
     let mut command = Command::new(&ffmpeg_path);
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-ss",
-            "0",
-            "-i",
-        ])
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss"])
+        .arg(timestamp.to_string())
+        .arg("-i")
         .arg(path)
         .args([
             "-map",
@@ -304,11 +313,11 @@ pub(crate) fn load_video_thumbnail(
             "-f",
             "image2pipe",
             "-vcodec",
-            "png",
+            "ppm",
             "pipe:1",
         ]);
 
-    let output = command_output_with_timeout(command, Duration::from_secs(15))
+    let output = command_output_with_timeout(command, Duration::from_secs(15), cancelled)
         .map_err(|error| format!("ffmpeg thumbnail extraction failed: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -345,7 +354,7 @@ pub(crate) fn load_ffprobe_metadata(path: &Path) -> String {
                 "json",
             ])
             .arg(path);
-        match command_output_with_timeout(command, Duration::from_secs(30)) {
+        match command_output_with_timeout(command, Duration::from_secs(30), None) {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
                 if !stdout.trim().is_empty() {
@@ -374,7 +383,10 @@ pub(crate) struct VideoMetadata {
     pub(crate) height: Option<u32>,
 }
 
-pub(crate) fn load_video_metadata(path: &Path) -> Option<VideoMetadata> {
+pub(crate) fn load_video_metadata(
+    path: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Option<VideoMetadata> {
     let ffprobe_path = resolve_ffprobe_path()?;
     let mut command = Command::new(ffprobe_path);
     command
@@ -387,7 +399,7 @@ pub(crate) fn load_video_metadata(path: &Path) -> Option<VideoMetadata> {
             "json",
         ])
         .arg(path);
-    let out = command_output_with_timeout(command, Duration::from_secs(15)).ok()?;
+    let out = command_output_with_timeout(command, Duration::from_secs(15), cancelled).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -438,7 +450,7 @@ pub(crate) fn load_file_metadata(
         } else if let Some(exiftool_path) = resolve_exiftool_path() {
             let mut command = Command::new(&exiftool_path);
             command.args(["-a", "-u", "-g1", "-H"]).arg(&inspect_path);
-            match command_output_with_timeout(command, Duration::from_secs(30)) {
+            match command_output_with_timeout(command, Duration::from_secs(30), None) {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
                     if !stdout.trim().is_empty() {

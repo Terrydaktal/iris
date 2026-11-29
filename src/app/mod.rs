@@ -38,8 +38,12 @@ mod runtime;
 mod search;
 #[cfg(test)]
 mod tests;
+mod thumbnail_image;
+mod thumbnails;
 mod ui;
 mod viewer_assets;
+
+use thumbnails::{PreviewTile, ThumbnailLoader, ThumbnailStyle};
 
 // This is the small internal facade used by the feature modules. Keep the
 // exports explicit so a module's cross-cutting dependencies remain visible.
