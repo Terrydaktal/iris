@@ -56,3 +56,6 @@ ChatGPT Image*.png
 # Generated application build versions.
 /.app-version/
 /build-support/__pycache__/
+
+# Generated artifact-bound content receipts (including alternate output paths).
+*.program-build.json

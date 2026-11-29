@@ -196,6 +196,29 @@ The machine-readable implementation contract is in
 
 ## Build And Run Iris
 
+To build Iris and record a bounded, content-based baseline for its declared
+source/build inputs, use `make build`. The new Makefile wraps the existing
+`cargo build --release --bin iris`; `build-support/build_receipt.py` writes the
+private, ignored `target/release/iris.program-build.json` only after a successful
+build creates or changes that exact artifact. It neither starts Iris nor changes
+the existing application-version numbering scheme.
+
+The receipt hashes `src/`, Cargo manifest/lock/configuration, `build.rs`, the
+Makefile and the compiled version-helper sources. `APP-VERSION` remains
+version-metadata-only, not a source-content change. Receipt checks can distinguish
+unchanged touched files from same-timestamp content edits and count added/missing
+regular files within `src/`. This is explicit partial coverage, not proof of all
+compiler, dependency, environment or generated inputs. Command arguments and
+explicit environment values are stored only as hashes. Changing Cargo target
+directories/profiles requires updating the declared artifact path accordingly.
+
+An up-to-date binary with no previous receipt cannot be retrospectively blessed
+by a no-op build or `touch`: the wrapper refuses to create that first baseline.
+After a genuine content-changing build, a subsequent unchanged normal build
+retains its existing valid receipt. Direct Cargo builds remain available, but a
+changed artifact without a matching new receipt is deliberately not trusted as
+having a current source baseline. Neither command below records a receipt:
+
 ```bash
 cargo run --release -- --no-daemon
 ```
