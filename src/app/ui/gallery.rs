@@ -30,6 +30,7 @@ fn show_gallery_rows(
     thumbnail_scale: f32,
     num_items: usize,
     scroll_source: egui::scroll_area::ScrollSource,
+    scroll_to_top: bool,
     mut show_tile: impl FnMut(&mut egui::Ui, usize, usize, egui::Rect),
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     let scroll = ui.spacing().scroll;
@@ -46,8 +47,14 @@ fn show_gallery_rows(
     let visible_rows = (ui.available_height() / row_height).max(1.0);
     let scroll_speed_multiplier = (10.0 / visible_rows).clamp(0.75, 4.0);
 
+    const SCROLL_SALT: &str = "gallery_scroll_area";
+    if scroll_to_top {
+        // Reset the whole state so old drag momentum cannot move the new results.
+        let id = ui.make_persistent_id(egui::Id::new(SCROLL_SALT));
+        egui::scroll_area::State::default().store(ui.ctx(), id);
+    }
     egui::ScrollArea::vertical()
-        .id_salt("gallery_scroll_area")
+        .id_salt(SCROLL_SALT)
         .max_width(viewport_width)
         .min_scrolled_width(0.0)
         .scroll_source(scroll_source)
@@ -612,12 +619,18 @@ impl ImageViewer {
                         egui::scroll_area::ScrollSource::ALL
                     };
 
+                    let scroll_to_top = is_active_semantic_search
+                        && std::mem::take(&mut self.gallery_scroll_to_top);
+                    if scroll_to_top {
+                        self.thumbnail_loader.reset_gallery_scroll();
+                    }
                     let scroll = show_gallery_rows(
                         ui,
                         viewport_width,
                         self.gallery_thumbnail_scale,
                         num_items,
                         gallery_scroll_source,
+                        scroll_to_top,
                         |ui, row_idx, item_idx, rect| {
                                     if !ui.is_rect_visible(rect) {
                                         return;
@@ -1073,6 +1086,7 @@ mod tests {
                                             scale,
                                             170_226,
                                             egui::scroll_area::ScrollSource::ALL,
+                                            false,
                                             |_, _, index, rect| tiles.push((index, rect)),
                                         );
                                         assert!(!tiles.is_empty());
@@ -1100,6 +1114,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gallery_scroll_reset_shows_first_row_immediately() {
+        let ctx = egui::Context::default();
+        let mut scroll_id = None;
+        let mut draw = |reset| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(id) = scroll_id {
+                            let mut state = egui::scroll_area::State::load(ctx, id).unwrap();
+                            state.offset.y = 2_000.0;
+                            state.store(ctx, id);
+                        }
+                        let mut first_row = None;
+                        let scroll = show_gallery_rows(
+                            ui,
+                            ui.available_width(),
+                            1.0,
+                            1_000,
+                            egui::scroll_area::ScrollSource::ALL,
+                            reset,
+                            |_, row, _, _| {
+                                first_row.get_or_insert(row);
+                            },
+                        );
+                        if reset {
+                            assert_eq!(first_row, Some(0));
+                            assert_eq!(scroll.state.offset.y, 0.0);
+                        } else if scroll_id.is_some() {
+                            assert!(first_row.unwrap() > 0);
+                            assert_eq!(scroll.state.offset.y, 2_000.0);
+                        }
+                        scroll_id = Some(scroll.id);
+                    });
+                },
+            );
+        };
+        draw(false);
+        draw(false);
+        draw(true);
     }
 
     fn result(path: Option<&str>, is_video: bool) -> SearchResult {

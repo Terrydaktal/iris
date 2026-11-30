@@ -518,6 +518,7 @@ pub(crate) struct ImageViewer {
     pub(crate) recursive_images: Arc<Vec<PathBuf>>,
     pub(crate) recursive_video_indices: Vec<usize>,
     pub(crate) gallery_thumbnail_scale: f32,
+    pub(crate) gallery_scroll_to_top: bool,
     pub(crate) grid_loading: bool,
     pub(crate) recursive_rx: Option<Receiver<super::media_scan::ScanUpdate>>,
     pub(crate) recursive_scan_token: Arc<AtomicU64>,

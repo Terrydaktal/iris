@@ -113,6 +113,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn invalidate_background_searches(&mut self) {
+        self.gallery_scroll_to_top = false;
         self.advanced_clip.cancel();
         self.semantic_search_generation = self.semantic_search_generation.wrapping_add(1);
         self.search_token.store(

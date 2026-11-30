@@ -139,6 +139,7 @@ impl ImageViewer {
             recursive_images: Arc::new(Vec::new()),
             recursive_video_indices: Vec::new(),
             gallery_thumbnail_scale: 1.0,
+            gallery_scroll_to_top: false,
             grid_loading: false,
             recursive_rx: None,
             recursive_scan_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),

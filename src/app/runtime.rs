@@ -1582,6 +1582,7 @@ impl ImageViewer {
                 let mut rows = payload.rows;
                 let mut source = self.pending_similarity_source.take();
                 let source_label = self.pending_similarity_label.take();
+                self.gallery_scroll_to_top = source_label.is_some();
                 let db_roots = get_db_roots();
                 if let Some(source) = source.as_mut() {
                     if source.media_path.is_none() {
