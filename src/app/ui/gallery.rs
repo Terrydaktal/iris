@@ -335,8 +335,8 @@ impl ImageViewer {
             let mut apply_cutoff = false;
             ui.horizontal_wrapped(|ui| {
                 let hint = match self.semantic_mode {
-                    SearchMode::Filename => "Filter by filename...",
-                    SearchMode::Clip => "Describe the photo or paste an image with Ctrl+V",
+                    SearchMode::Filename => "Filter by filename or drop a file...",
+                    SearchMode::Clip => "Describe a photo, paste an image, or drop a file",
                     SearchMode::Ocr => "Type word/text found inside the image",
                 };
 
@@ -345,6 +345,13 @@ impl ImageViewer {
                     .id(search_id)
                     .hint_text(hint)
                     .desired_width(320.0));
+                if self.semantic_mode != SearchMode::Ocr
+                    && let Some(path) = self.desktop.search_drop_path(&search_resp, self.semantic_mode == SearchMode::Clip)
+                {
+                    self.semantic_query = path;
+                    search_resp.request_focus();
+                    ctx.request_repaint();
+                }
                 let enter_pressed = text_edit_enter_pressed(&search_resp);
 
                 ui.add_space(8.0);

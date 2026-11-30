@@ -235,6 +235,7 @@ impl eframe::App for ImageViewer {
         if let Err(error) = self.desktop.poll() {
             self.semantic_status = error;
         }
+        self.desktop.begin_search_drop_frame();
         if self.desktop.needs_poll() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -604,6 +605,7 @@ impl eframe::App for ImageViewer {
 
         if self.show_home_page {
             self.show_home_page_view(ctx);
+            self.desktop.end_search_drop_frame();
             self.thumbnail_loader.reset_gallery_scroll();
             self.load_visible_previews(ctx);
             return;
@@ -1489,6 +1491,7 @@ impl eframe::App for ImageViewer {
         if !self.show_grid {
             self.thumbnail_loader.reset_gallery_scroll();
         }
+        self.desktop.end_search_drop_frame();
         self.load_visible_previews(ctx);
         if self.flat_loading || self.grid_loading || self.sift_align_all_running {
             ctx.request_repaint();

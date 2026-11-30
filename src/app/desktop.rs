@@ -1,6 +1,24 @@
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod native_loop;
+#[cfg(target_os = "linux")]
+mod wayland_drop;
+
+fn search_path_text(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    (path.is_absolute() && !text.contains(['\r', '\n', '\0'])).then_some(text)
+}
+
+fn take_window_search_drop(ctx: &eframe::egui::Context) -> Option<String> {
+    ctx.input_mut(|input| {
+        std::mem::take(&mut input.raw.dropped_files)
+            .into_iter()
+            .find_map(|drop| search_path_text(drop.path.as_deref()?).map(str::to_owned))
+    })
+}
+
 fn mpv_command(path: &Path, start_seconds: Option<f32>) -> Command {
     let mut command = Command::new("mpv");
     command
@@ -58,6 +76,38 @@ mod playback_tests {
         );
         let command = mpv_command(Path::new("video.mp4"), Some(-4.0));
         assert!(command.get_args().any(|arg| arg == "--start=0.000"));
+    }
+}
+
+#[cfg(test)]
+mod search_drop_tests {
+    use super::*;
+    use eframe::egui;
+
+    #[test]
+    fn file_drop_fills_a_local_search_path_once() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join("photo with spaces.jpg");
+        let _ = ctx.run(
+            egui::RawInput {
+                dropped_files: vec![
+                    egui::DroppedFile::default(),
+                    egui::DroppedFile {
+                        path: Some("relative.jpg".into()),
+                        ..Default::default()
+                    },
+                    egui::DroppedFile {
+                        path: Some(path.clone()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                assert_eq!(take_window_search_drop(ctx).as_deref(), path.to_str());
+                assert_eq!(take_window_search_drop(ctx), None);
+            },
+        );
     }
 }
 
@@ -286,42 +336,87 @@ pub(crate) struct DesktopIntegration {
     ctx: eframe::egui::Context,
     viewer_gesture: ViewerDragGesture,
     #[cfg(target_os = "linux")]
-    wayland: Option<wayland::WaylandDesktop>,
+    wayland: Option<native_loop::WaylandHandle>,
+}
+
+pub(crate) fn run_native(
+    options: eframe::NativeOptions,
+    create: impl FnOnce(&eframe::CreationContext<'_>, DesktopIntegration) -> Box<dyn eframe::App>,
+) -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    return native_loop::run(options, create);
+    #[cfg(not(target_os = "linux"))]
+    eframe::run_native(
+        "iris",
+        options,
+        Box::new(move |cc| Ok(create(cc, DesktopIntegration::new(cc)))),
+    )
 }
 
 impl DesktopIntegration {
-    pub(crate) fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self {
-                ctx: creation_context.egui_ctx.clone(),
-                viewer_gesture: ViewerDragGesture::default(),
-                wayland: wayland::WaylandDesktop::new(creation_context).ok(),
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self {
-                ctx: creation_context.egui_ctx.clone(),
-                viewer_gesture: ViewerDragGesture::default(),
-            }
+    fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            ctx: creation_context.egui_ctx.clone(),
+            viewer_gesture: ViewerDragGesture::default(),
+            #[cfg(target_os = "linux")]
+            wayland: None,
         }
     }
 
     pub(crate) fn poll(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = self.wayland.as_mut() {
-            return wayland.poll();
+            return wayland.borrow_mut().poll();
         }
 
         Ok(())
     }
 
+    pub(crate) fn begin_search_drop_frame(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = &mut self.wayland {
+            wayland.borrow_mut().begin_search_drop_frame();
+        }
+    }
+
+    pub(crate) fn end_search_drop_frame(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = &mut self.wayland {
+            wayland.borrow_mut().end_search_drop_frame();
+        }
+    }
+
+    pub(crate) fn search_drop_path(
+        &mut self,
+        response: &eframe::egui::Response,
+        allow_image: bool,
+    ) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = &mut self.wayland {
+            let ctx = &response.ctx;
+            let scale = ctx.pixels_per_point()
+                / ctx
+                    .native_pixels_per_point()
+                    .unwrap_or_else(|| ctx.pixels_per_point());
+            let rect = eframe::egui::Rect::from_min_max(
+                eframe::egui::Pos2::ZERO + response.rect.min.to_vec2() * scale,
+                eframe::egui::Pos2::ZERO + response.rect.max.to_vec2() * scale,
+            );
+            return wayland
+                .borrow_mut()
+                .search_drop_path(rect, allow_image)
+                .as_deref()
+                .and_then(search_path_text)
+                .map(str::to_owned);
+        }
+        let _ = allow_image;
+        take_window_search_drop(&response.ctx)
+    }
+
     pub(crate) fn start(&mut self, path: &Path) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = self.wayland.as_mut() {
-            return wayland.start(path);
+            return wayland.borrow_mut().start(path);
         }
 
         let _ = path;
@@ -336,7 +431,7 @@ impl DesktopIntegration {
         let mut command = mpv_command(path, start_seconds);
         #[cfg(target_os = "linux")]
         if let Some(wayland) = self.wayland.as_mut() {
-            let result = wayland.launch_mpv(command);
+            let result = wayland.borrow_mut().launch_mpv(command);
             self.ctx.request_repaint();
             return result;
         }
@@ -346,6 +441,7 @@ impl DesktopIntegration {
     pub(crate) fn needs_poll(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = self.wayland.as_ref() {
+            let wayland = wayland.borrow();
             return wayland.is_active() || wayland.has_pending_launches();
         }
         false
@@ -359,7 +455,7 @@ impl DesktopIntegration {
     pub(crate) fn is_active(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = self.wayland.as_ref() {
-            return wayland.is_active();
+            return wayland.borrow().is_active();
         }
 
         false
@@ -369,7 +465,10 @@ impl DesktopIntegration {
 #[cfg(target_os = "linux")]
 mod wayland {
     use super::spawn_mpv;
-    use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+    use super::wayland_drop::{IncomingFiles, URI_LIST_MIME};
+    use raw_window_handle::{
+        HasDisplayHandle, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
+    };
     use std::fs::File;
     use std::io::Write as _;
     use std::os::fd::OwnedFd;
@@ -394,13 +493,13 @@ mod wayland {
         self, XdgActivationV1,
     };
 
-    const URI_LIST_MIME: &str = "text/uri-list";
     const BTN_LEFT: u32 = 0x110;
 
     pub(super) struct WaylandDesktop {
         connection: Connection,
         queue: EventQueue<DragState>,
         state: DragState,
+        dispatch_error: Option<String>,
     }
 
     #[derive(Default)]
@@ -415,6 +514,8 @@ mod wayland {
         seat: Option<WlSeat>,
         pointer: Option<WlPointer>,
         data_device: Option<WlDataDevice>,
+        window_surface: usize,
+        incoming: IncomingFiles,
         pointer_surface: Option<WlSurface>,
         press_surface: Option<WlSurface>,
         press_serial: Option<u32>,
@@ -430,15 +531,14 @@ mod wayland {
     }
 
     impl WaylandDesktop {
-        pub(super) fn new(creation_context: &eframe::CreationContext<'_>) -> Result<Self, String> {
-            let display_handle = creation_context
+        pub(super) fn register(event_loop: &impl HasDisplayHandle) -> Result<Self, String> {
+            let display_handle = event_loop
                 .display_handle()
                 .map_err(|error| format!("failed to access display handle: {error}"))?;
             let RawDisplayHandle::Wayland(display) = display_handle.as_raw() else {
                 return Err("Iris is not running on native Wayland".to_string());
             };
-
-            // eframe owns the display. This guest backend has its own event queue and
+            // Winit owns the display. This guest backend has its own event queue and
             // neither disconnects the display nor independently reads its socket.
             let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
             let connection = Connection::from_backend(backend);
@@ -459,13 +559,42 @@ mod wayland {
                 connection,
                 queue,
                 state,
+                dispatch_error: None,
             })
         }
 
+        pub(super) fn attach(
+            mut self,
+            creation_context: &eframe::CreationContext<'_>,
+        ) -> Result<Self, String> {
+            let window_handle = creation_context
+                .window_handle()
+                .map_err(|error| format!("failed to access window handle: {error}"))?;
+            let RawWindowHandle::Wayland(window) = window_handle.as_raw() else {
+                return Err("Iris has no native Wayland window".to_string());
+            };
+            self.state.window_surface = window.surface.as_ptr() as usize;
+            let ctx = &creation_context.egui_ctx;
+            self.state.incoming = IncomingFiles::new(ctx.clone());
+            Ok(self)
+        }
+
+        pub(super) fn dispatch_events(&mut self) {
+            if self.dispatch_error.is_none()
+                && let Err(error) = self.queue.dispatch_pending(&mut self.state)
+            {
+                self.dispatch_error = Some(format!("Wayland desktop dispatch failed: {error}"));
+            }
+            let _ = self.connection.flush();
+        }
+
         pub(super) fn poll(&mut self) -> Result<(), String> {
-            self.queue
-                .dispatch_pending(&mut self.state)
-                .map_err(|error| format!("Wayland desktop dispatch failed: {error}"))?;
+            self.dispatch_events();
+            if let Some(error) = self.dispatch_error.take() {
+                return Err(error);
+            }
+            self.state.incoming.poll_transfer();
+            let _ = self.connection.flush();
             // An unresponsive activation service must not prevent video playback.
             let now = Instant::now();
             for index in (0..self.state.pending_launches.len()).rev() {
@@ -479,6 +608,23 @@ mod wayland {
                 return Err(error);
             }
             Ok(())
+        }
+
+        pub(super) fn begin_search_drop_frame(&mut self) {
+            self.state.incoming.begin_frame();
+        }
+
+        pub(super) fn end_search_drop_frame(&mut self) {
+            self.state.incoming.end_frame();
+            let _ = self.connection.flush();
+        }
+
+        pub(super) fn search_drop_path(
+            &mut self,
+            rect: eframe::egui::Rect,
+            allow_image: bool,
+        ) -> Option<std::path::PathBuf> {
+            self.state.incoming.search_field(rect, allow_image)
         }
 
         pub(super) fn launch_mpv(&mut self, mut command: Command) -> Result<(), String> {
@@ -746,25 +892,48 @@ mod wayland {
         ]);
 
         fn event(
-            _state: &mut Self,
+            state: &mut Self,
             _device: &WlDataDevice,
-            _event: wl_data_device::Event,
+            event: wl_data_device::Event,
             _data: &(),
             _connection: &Connection,
             _qh: &QueueHandle<Self>,
         ) {
+            match event {
+                wl_data_device::Event::Enter {
+                    serial,
+                    surface,
+                    x,
+                    y,
+                    id: Some(offer),
+                } => {
+                    if surface.id().as_ptr() as usize == state.window_surface {
+                        state.incoming.enter(offer, serial, x, y);
+                    } else {
+                        state.incoming.ignore_offer(offer);
+                    }
+                }
+                wl_data_device::Event::Motion { x, y, .. } => state.incoming.motion(x, y),
+                wl_data_device::Event::Leave => state.incoming.leave(),
+                wl_data_device::Event::Drop => state.incoming.drop_file(),
+                wl_data_device::Event::Selection { id: Some(offer) } => {
+                    state.incoming.ignore_offer(offer);
+                }
+                _ => {}
+            }
         }
     }
 
     impl Dispatch<WlDataOffer, ()> for DragState {
         fn event(
-            _state: &mut Self,
-            _offer: &WlDataOffer,
-            _event: wl_data_offer::Event,
+            state: &mut Self,
+            offer: &WlDataOffer,
+            event: wl_data_offer::Event,
             _data: &(),
             _connection: &Connection,
             _qh: &QueueHandle<Self>,
         ) {
+            state.incoming.offer_event(offer, event);
         }
     }
 

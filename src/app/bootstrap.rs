@@ -174,68 +174,49 @@ pub(crate) fn run() -> eframe::Result {
         ..Default::default()
     };
 
-    let rx_shared = Arc::new(Mutex::new(Some(rx)));
-    let rx_shared_clone = rx_shared.clone();
-    let image_path_clone = image_path.clone();
-    let comparison_paths_clone = comparison_paths.clone();
-    let ctx_shared_clone = ctx_shared.clone();
     let diagnostics_clone = diagnostics.clone();
     let shutdown_cleanup_clone = shutdown_cleanup.clone();
 
-    let mut result = eframe::run_native(
-        "iris",
-        options.clone(),
-        Box::new(move |cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            let rx_taken = rx_shared_clone.lock().unwrap().take().unwrap();
-            Ok(Box::new(ImageViewer::new(
-                image_path_clone,
-                rx_taken,
-                ctx_shared_clone,
-                start_on_home_page,
-                comparison_paths_clone,
-                diagnostics_clone,
-                shutdown_cleanup_clone,
-                DesktopIntegration::new(cc),
-            )))
-        }),
-    );
-
-    if result.is_err() {
-        // Fallback to X11 backend if Wayland graphics context fails (e.g., NVIDIA EGL OutOfMemory)
-        unsafe {
-            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
-        }
-        let diagnostics_clone = diagnostics.clone();
-        let shutdown_cleanup_clone = shutdown_cleanup.clone();
-        result = eframe::run_native(
-            "iris",
-            options,
-            Box::new(move |cc| {
-                egui_extras::install_image_loaders(&cc.egui_ctx);
-                let rx_taken = rx_shared.lock().unwrap().take().unwrap();
-                Ok(Box::new(ImageViewer::new(
-                    image_path,
-                    rx_taken,
-                    ctx_shared,
-                    start_on_home_page,
-                    comparison_paths,
-                    diagnostics_clone,
-                    shutdown_cleanup_clone,
-                    DesktopIntegration::new(cc),
-                )))
-            }),
-        );
-    }
+    let result = super::desktop::run_native(options, move |cc, desktop| {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        Box::new(ImageViewer::new(
+            image_path,
+            rx,
+            ctx_shared,
+            start_on_home_page,
+            comparison_paths,
+            diagnostics_clone,
+            shutdown_cleanup_clone,
+            desktop,
+        ))
+    });
 
     if bind_socket {
         let _ = std::fs::remove_file(&socket_path);
     }
-    // Keep the control plane alive across a failed native backend attempt so the
-    // X11 fallback can reuse the same diagnostic state. Shut it down only after
-    // the final backend has returned.
     diagnostics.shutdown();
     shutdown_cleanup.finish();
+
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &result
+        && std::env::var_os("WINIT_UNIX_BACKEND").as_deref() != Some("x11".as_ref())
+        && ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        && std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Winit cannot create a second event loop in the same process. Retry with
+        // a clean X11 event loop after releasing this instance's resources.
+        eprintln!("Iris: native window failed ({error}); retrying with X11");
+        let exec_error = std::process::Command::new(
+            std::env::current_exe().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?,
+        )
+        .args(std::env::args_os().skip(1))
+        .env("WINIT_UNIX_BACKEND", "x11")
+        .exec();
+        eprintln!("Iris: could not restart with X11: {exec_error}");
+    }
 
     result
 }
