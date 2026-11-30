@@ -47,6 +47,28 @@ fn attach_semantic_source_paths(mut rows: Vec<SearchResult>) -> Vec<SearchResult
     rows
 }
 
+pub(super) fn encode_clip_text(
+    encoder: &Mutex<Option<ClipTextEncoder>>,
+    query: &str,
+    cancelled: impl FnOnce() -> bool,
+) -> Result<Vec<f32>> {
+    let mut encoder = encoder
+        .lock()
+        .map_err(|_| anyhow!("CLIP encoder unavailable"))?;
+    if cancelled() {
+        bail!("Search superseded");
+    }
+    if encoder.is_none() {
+        let models = resolve_media_indexer_dir().join("models/clip-text");
+        *encoder = Some(ClipTextEncoder::new(
+            &models.join("clip_text.onnx"),
+            &models.join("tokenizer.json"),
+            64,
+        )?);
+    }
+    encoder.as_mut().unwrap().embed(query)
+}
+
 impl ImageViewer {
     pub(crate) fn replace_semantic_results(&mut self, rows: impl Into<Arc<[SearchResult]>>) {
         self.semantic_results = rows.into();
@@ -646,23 +668,7 @@ impl ImageViewer {
             return;
         };
 
-        let query_vector = match indices.encoder.embed(&q) {
-            Ok(vec) => vec,
-            Err(err) => {
-                self.semantic_status = format!("❌ Text Embedding failed: {err}");
-                return;
-            }
-        };
-
-        if query_vector.len() != indices.clip_index.dim {
-            self.semantic_status = format!(
-                "❌ Error: Query dim {} does not match index dim {}",
-                query_vector.len(),
-                indices.clip_index.dim
-            );
-            return;
-        }
-
+        let encoder = Arc::clone(&self.clip_encoder);
         let match_threshold = self.semantic_match_threshold;
         let video_only = self.semantic_video_only;
         let indexed_items = indices.clip_index.entries.len();
@@ -682,6 +688,25 @@ impl ImageViewer {
         let diagnostics = self.diagnostics.clone();
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("clip_search");
+            let vector = (|| -> Result<Vec<f32>> {
+                let vector = encode_clip_text(&encoder, &q, || false)?;
+                if vector.len() != clip_index.dim {
+                    bail!(
+                        "Query dim {} does not match index dim {}",
+                        vector.len(),
+                        clip_index.dim
+                    );
+                }
+                Ok(vector)
+            })();
+            let query_vector = match vector {
+                Ok(vector) => vector,
+                Err(error) => {
+                    let _ = tx.send(Err(error.to_string()));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
             let started = Instant::now();
             let ann_result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -815,10 +840,8 @@ impl ImageViewer {
             return None;
         };
         let mut best: Option<(&ClipEntry, f32)> = None;
-        for entry in &indices.clip_index.entries {
-            if entry.file_name.as_ref() != row.file_name.as_str() {
-                continue;
-            }
+        for &index in indices.clip_index.by_file.get(row.file_name.as_str())? {
+            let entry = &indices.clip_index.entries[index];
             let dt = (entry.timestamp_sec - row.timestamp_sec).abs();
             match best {
                 Some((_current, best_dt)) if dt >= best_dt => {}
@@ -920,9 +943,11 @@ impl ImageViewer {
     ) -> Vec<Vec<f32>> {
         indices
             .face_index
-            .entries
-            .iter()
-            .filter(|entry| entry.file_name.as_ref() == file_name)
+            .by_file
+            .get(file_name)
+            .into_iter()
+            .flatten()
+            .map(|&i| &indices.face_index.entries[i])
             .map(|entry| entry.vector.clone())
             .collect()
     }
@@ -1166,6 +1191,11 @@ impl ImageViewer {
                 self.start_on_demand_embedding_request(request, true, false, ctx);
             }
             PendingSearchRequest::Person { db_file_name, .. } => {
+                if !self.faces_loaded {
+                    self.pending_search_request = Some(request);
+                    self.start_face_index_load(ctx);
+                    return;
+                }
                 if let Some(db_name) = db_file_name {
                     let query_faces = self.query_face_vectors_for_seed(db_name);
                     if !query_faces.is_empty() {

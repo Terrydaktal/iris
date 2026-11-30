@@ -374,6 +374,10 @@ pub(crate) fn load_or_discover_db_roots(db_dir: &Path) -> HashMap<String, PathBu
             .await
             .unwrap_or_default();
 
+        if !roots.is_empty() && roots.values().all(|root| root.is_dir()) {
+            return roots;
+        }
+
         let samples = collect_collection_samples_from_media_index(db_dir)
             .await
             .unwrap_or_default();

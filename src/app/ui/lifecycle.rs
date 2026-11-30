@@ -1,4 +1,18 @@
 use super::*;
+use crate::app::model::{BasenameIndex, LoadedClip};
+
+fn extend_basenames<'a>(map: &mut BasenameIndex, keys: impl Iterator<Item = &'a str>) {
+    for key in keys {
+        if let Some(name) = Path::new(key).file_name() {
+            let entries = map
+                .entry(name.to_string_lossy().to_lowercase())
+                .or_default();
+            if !entries.iter().any(|entry| entry == key) {
+                entries.push(key.to_owned());
+            }
+        }
+    }
+}
 use std::sync::atomic::AtomicU64;
 
 impl ImageViewer {
@@ -161,6 +175,9 @@ impl ImageViewer {
             video_duration_tx,
 
             // AI Explorer defaults
+            clip_encoder: Arc::default(),
+            faces_loaded: false,
+            face_index_rx: None,
             db_loaded: false,
             db_loading: false,
             db_supplemental_loaded: false,
@@ -271,7 +288,7 @@ impl ImageViewer {
         self.db_loading = true;
         self.db_supplemental_loaded = false;
         self.db_supplemental_loading = false;
-        self.semantic_status = "Loading CLIP index and text encoder...".to_string();
+        self.semantic_status = "Loading CLIP index...".to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.db_rx = Some(rx);
         let ctx_clone = ctx.clone();
@@ -293,37 +310,47 @@ impl ImageViewer {
                 }
             };
 
-            let clip_result: Result<(ClipIndex, ClipTextEncoder), anyhow::Error> =
-                rt.block_on(async {
-                    let db_dir_buf = get_db_dir();
-                    let db_dir = db_dir_buf.as_path();
-                    let table_name = MEDIA_INDEX_TABLE;
-                    let media_indexer_dir = resolve_media_indexer_dir();
-                    let onnx_path_buf = media_indexer_dir.join("models/clip-text/clip_text.onnx");
-                    let tokenizer_path_buf =
-                        media_indexer_dir.join("models/clip-text/tokenizer.json");
-                    let onnx_path = onnx_path_buf.as_path();
-                    let tokenizer_path = tokenizer_path_buf.as_path();
-
-                    let db_fut = load_clip_database_index(db_dir, table_name);
-                    let encoder_fut = async { ClipTextEncoder::new(onnx_path, tokenizer_path, 64) };
-                    tokio::try_join!(db_fut, encoder_fut)
-                });
-
-            let clip_loaded = clip_result.is_ok();
-            let _ = tx.send(DatabaseLoadMessage::ClipReady(
-                clip_result.map_err(|e| e.to_string()),
-            ));
-            ctx_clone.request_repaint();
-            if !clip_loaded {
+            let db_dir = get_db_dir();
+            let clip = match rt.block_on(load_clip_database_index(&db_dir, MEDIA_INDEX_TABLE)) {
+                Ok(index) => index,
+                Err(error) => {
+                    let _ = tx.send(DatabaseLoadMessage::ClipReady(Err(error.to_string())));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+            let embedded_files = clip.by_file.keys().map(|name| name.to_string()).collect();
+            let mut basenames = BasenameIndex::new();
+            extend_basenames(&mut basenames, clip.by_file.keys().map(|key| key.as_ref()));
+            let basenames = Arc::new(basenames);
+            if tx
+                .send(DatabaseLoadMessage::ClipReady(Ok(LoadedClip {
+                    index: clip,
+                    embedded_files,
+                    basenames: Arc::clone(&basenames),
+                })))
+                .is_err()
+            {
                 return;
             }
-
+            ctx_clone.request_repaint();
             let supplemental_result = rt
                 .block_on(load_supplemental_database_indices(
-                    get_db_dir().as_path(),
+                    &db_dir,
                     MEDIA_INDEX_TABLE,
                 ))
+                .map(|data| {
+                    let mut basenames = (*basenames).clone();
+                    extend_basenames(
+                        &mut basenames,
+                        data.phash_master_by_file
+                            .keys()
+                            .chain(data.similar_by_master.keys())
+                            .chain(data.sift_info_by_file.keys())
+                            .map(String::as_str),
+                    );
+                    (data, basenames)
+                })
                 .map_err(|e| e.to_string());
             let _ = tx.send(DatabaseLoadMessage::SupplementalReady(supplemental_result));
             ctx_clone.request_repaint();
@@ -336,35 +363,15 @@ impl ImageViewer {
             return;
         };
         match rx.try_recv() {
-            Ok(DatabaseLoadMessage::ClipReady(Ok((clip_index, encoder)))) => {
-                let clip_embedded_files: HashSet<String> = clip_index
-                    .entries
-                    .iter()
-                    .map(|entry| entry.file_name.to_string())
-                    .collect();
-                let mut basename_to_db_filename = HashMap::new();
-                for entry in &clip_index.entries {
-                    if let Some(fname) = Path::new(entry.file_name.as_ref()).file_name() {
-                        let names = basename_to_db_filename
-                            .entry(fname.to_string_lossy().to_lowercase())
-                            .or_insert_with(Vec::new);
-                        let name = entry.file_name.to_string();
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                }
+            Ok(DatabaseLoadMessage::ClipReady(Ok(loaded))) => {
                 self.db_indices = Some(DatabaseIndices {
-                    clip_index: Arc::new(clip_index),
-                    face_index: Arc::new(FaceIndex {
-                        entries: Vec::new(),
-                        file_count: 0,
-                    }),
+                    clip_index: Arc::new(loaded.index),
+                    face_index: Arc::default(),
                     ocr_index: Arc::new(OcrIndex {
                         entries: Vec::new(),
                         file_count: 0,
                     }),
-                    clip_embedded_files: Arc::new(clip_embedded_files),
+                    clip_embedded_files: Arc::new(loaded.embedded_files),
                     ocr_embedded_files: Arc::new(HashSet::new()),
                     similar_by_master: HashMap::new(),
                     source_mtime_by_file: Arc::new(HashMap::new()),
@@ -377,15 +384,14 @@ impl ImageViewer {
                     sift_root_by_file: Arc::new(HashMap::new()),
                     sift_members_by_root: Arc::new(HashMap::new()),
                     skipped_processing_files: Arc::new(HashSet::new()),
-                    basename_to_db_filename: Arc::new(basename_to_db_filename),
-                    encoder,
+                    basename_to_db_filename: loaded.basenames,
                 });
                 self.db_loaded = true;
                 self.db_loading = false;
                 self.db_supplemental_loaded = false;
                 self.db_supplemental_loading = true;
                 self.semantic_status =
-                    "CLIP ready. Loading OCR, face, duplicate, and SIFT indexes in the background."
+                    "CLIP ready. Loading OCR, duplicate, and SIFT indexes in the background."
                         .to_string();
                 self.run_pending_db_request(false);
                 self.db_rx = Some(rx);
@@ -393,9 +399,8 @@ impl ImageViewer {
             Ok(DatabaseLoadMessage::ClipReady(Err(err))) => {
                 self.fail_db_load(err);
             }
-            Ok(DatabaseLoadMessage::SupplementalReady(Ok(data))) => {
+            Ok(DatabaseLoadMessage::SupplementalReady(Ok((data, basenames)))) => {
                 if let Some(indices) = self.db_indices.as_mut() {
-                    indices.face_index = Arc::new(data.face_index);
                     indices.ocr_index = Arc::new(data.ocr_index);
                     indices.ocr_embedded_files = Arc::new(data.ocr_embedded_files);
                     indices.similar_by_master = data.similar_by_master;
@@ -409,23 +414,7 @@ impl ImageViewer {
                     indices.sift_root_by_file = Arc::new(data.sift_root_by_file);
                     indices.sift_members_by_root = Arc::new(data.sift_members_by_root);
                     indices.skipped_processing_files = Arc::new(data.skipped_processing_files);
-                    let mut basename_to_db_filename = (*indices.basename_to_db_filename).clone();
-                    for key in indices
-                        .phash_master_by_file
-                        .keys()
-                        .chain(indices.similar_by_master.keys())
-                        .chain(indices.sift_info_by_file.keys())
-                    {
-                        if let Some(fname) = Path::new(key).file_name() {
-                            let names = basename_to_db_filename
-                                .entry(fname.to_string_lossy().to_lowercase())
-                                .or_insert_with(Vec::new);
-                            if !names.contains(key) {
-                                names.push(key.clone());
-                            }
-                        }
-                    }
-                    indices.basename_to_db_filename = Arc::new(basename_to_db_filename);
+                    indices.basename_to_db_filename = Arc::new(basenames);
                 }
                 self.db_supplemental_loaded = true;
                 self.missing_video_stills.get_mut().clear();
@@ -434,7 +423,7 @@ impl ImageViewer {
                 self.db_supplemental_loading = false;
                 if self.semantic_status.starts_with("CLIP ready.") {
                     self.semantic_status =
-                        "CLIP, OCR, face, duplicate, and SIFT indexes ready.".to_string();
+                        "CLIP, OCR, duplicate, and SIFT indexes ready.".to_string();
                 }
                 if self.semantic_result_order != SemanticResultOrder::BestMatch
                     && !self.semantic_results.is_empty()
@@ -484,6 +473,69 @@ impl ImageViewer {
         self.pending_search_request = None;
         self.pending_semantic_search_mode = None;
         self.semantic_status = format!("AI DB initialization failed: {err}");
+    }
+
+    pub(crate) fn start_face_index_load(&mut self, ctx: &egui::Context) {
+        if self.faces_loaded || self.face_index_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.face_index_rx = Some(rx);
+        self.semantic_status = "Loading face embeddings...".into();
+        let ctx = ctx.clone();
+        let diagnostics = self.diagnostics.clone();
+        std::thread::spawn(move || {
+            let task = diagnostics.task_guard("face_index_load");
+            let result = (|| -> Result<FaceIndex> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(crate::app::search::load_face_index(
+                    &get_db_dir(),
+                    MEDIA_INDEX_TABLE,
+                ))
+            })();
+            let _ = tx.send(result.map_err(|error| error.to_string()));
+            ctx.request_repaint();
+            task.complete();
+        });
+    }
+
+    pub(crate) fn poll_face_index_load(&mut self) {
+        let Some(rx) = self.face_index_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(index)) => {
+                if let Some(indices) = &mut self.db_indices {
+                    indices.face_index = Arc::new(index);
+                    self.faces_loaded = true;
+                    self.semantic_status = "Face embeddings ready.".into();
+                    if self.db_supplemental_loaded {
+                        self.run_pending_db_request(true);
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                if matches!(
+                    self.pending_search_request,
+                    Some(PendingSearchRequest::Person { .. })
+                ) {
+                    self.pending_search_request = None;
+                }
+                self.semantic_status = format!("Face embeddings could not be loaded: {error}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.face_index_rx = Some(rx),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if matches!(
+                    self.pending_search_request,
+                    Some(PendingSearchRequest::Person { .. })
+                ) {
+                    self.pending_search_request = None;
+                }
+                self.semantic_status = "Face index loader disconnected.".into();
+            }
+        }
     }
 
     pub(crate) fn run_pending_db_request(&mut self, supplemental_ready: bool) {

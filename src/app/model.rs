@@ -120,12 +120,15 @@ pub(crate) struct ImageViewState {
 }
 
 pub(crate) struct ClipIndex {
+    pub(crate) by_file: HashMap<Arc<str>, Vec<usize>>,
     pub(crate) entries: Vec<ClipEntry>,
     pub(crate) dim: usize,
     pub(crate) file_count: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct FaceIndex {
+    pub(crate) by_file: HashMap<Arc<str>, Vec<usize>>,
     pub(crate) entries: Vec<FaceEntry>,
     pub(crate) file_count: usize,
 }
@@ -405,7 +408,6 @@ pub(crate) struct DatabaseIndices {
     pub(crate) sift_members_by_root: Arc<HashMap<String, Vec<String>>>,
     pub(crate) skipped_processing_files: Arc<HashSet<String>>,
     pub(crate) basename_to_db_filename: Arc<HashMap<String, Vec<String>>>,
-    pub(crate) encoder: ClipTextEncoder,
 }
 
 impl DatabaseIndices {
@@ -421,7 +423,6 @@ impl DatabaseIndices {
 }
 
 pub(crate) struct SupplementalDbData {
-    pub(crate) face_index: FaceIndex,
     pub(crate) ocr_index: OcrIndex,
     pub(crate) ocr_embedded_files: HashSet<String>,
     pub(crate) similar_by_master: HashMap<String, Vec<SimilarFile>>,
@@ -437,9 +438,15 @@ pub(crate) struct SupplementalDbData {
     pub(crate) skipped_processing_files: HashSet<String>,
 }
 
+pub(crate) type BasenameIndex = HashMap<String, Vec<String>>;
+pub(crate) struct LoadedClip {
+    pub(crate) index: ClipIndex,
+    pub(crate) embedded_files: HashSet<String>,
+    pub(crate) basenames: Arc<BasenameIndex>,
+}
 pub(crate) enum DatabaseLoadMessage {
-    ClipReady(Result<(ClipIndex, ClipTextEncoder), String>),
-    SupplementalReady(Result<SupplementalDbData, String>),
+    ClipReady(Result<LoadedClip, String>),
+    SupplementalReady(Result<(SupplementalDbData, BasenameIndex), String>),
 }
 
 #[derive(Clone, Copy)]
@@ -538,6 +545,9 @@ pub(crate) struct ImageViewer {
     pub(crate) video_duration_loading: Option<(PathBuf, Arc<std::sync::atomic::AtomicBool>)>,
     pub(crate) video_duration_rx: std::sync::mpsc::Receiver<(PathBuf, Option<VideoMetadata>)>,
     pub(crate) video_duration_tx: std::sync::mpsc::Sender<(PathBuf, Option<VideoMetadata>)>,
+    pub(crate) clip_encoder: Arc<Mutex<Option<ClipTextEncoder>>>,
+    pub(crate) faces_loaded: bool,
+    pub(crate) face_index_rx: Option<Receiver<Result<FaceIndex, String>>>,
     pub(crate) db_loaded: bool,
     pub(crate) db_loading: bool,
     pub(crate) db_supplemental_loaded: bool,

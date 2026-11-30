@@ -38,6 +38,10 @@ impl ImageViewer {
             return;
         }
 
+        if video_count == 1 && !self.faces_loaded {
+            self.start_face_index_load(ctx);
+            return;
+        }
         let video_faces = if video_count == 1 {
             let video = selected.iter().find(|item| item.is_video).unwrap();
             let Some(db_filename) = video.db_filename.as_deref() else {
@@ -50,9 +54,12 @@ impl ImageViewer {
                 .map(|indices| {
                     indices
                         .face_index
-                        .entries
-                        .iter()
-                        .filter(|entry| entry.is_video && entry.file_name.as_ref() == db_filename)
+                        .by_file
+                        .get(db_filename)
+                        .into_iter()
+                        .flatten()
+                        .map(|&i| &indices.face_index.entries[i])
+                        .filter(|entry| entry.is_video)
                         .cloned()
                         .collect::<Vec<_>>()
                 })

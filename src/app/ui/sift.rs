@@ -274,6 +274,8 @@ impl ImageViewer {
                 self.db_supplemental_loading = false;
                 self.db_failed = false;
                 self.db_indices = None;
+                self.faces_loaded = false;
+                self.face_index_rx = None;
                 self.db_rx = None;
                 self.start_lazy_db_load(ctx);
                 self.semantic_status = format!(

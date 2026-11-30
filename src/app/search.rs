@@ -158,7 +158,7 @@ pub(crate) async fn load_clip_database_index(db_dir: &Path, table_name: &str) ->
         .execute()
         .await?;
     let table = db.open_table(table_name).execute().await?;
-    let stream = table
+    let mut stream = table
         .query()
         .select(Select::columns(&[
             "file_name",
@@ -168,17 +168,61 @@ pub(crate) async fn load_clip_database_index(db_dir: &Path, table_name: &str) ->
         ]))
         .execute()
         .await?;
-    let batches: Vec<RecordBatch> = stream.try_collect().await?;
+
     let mut entries = Vec::new();
     let mut dim = None;
     let mut seen = HashSet::new();
-    for batch in &batches {
-        parse_batch(batch, &mut entries, &mut dim, &mut seen)?;
+    while let Some(batch) = stream.try_next().await? {
+        parse_batch(&batch, &mut entries, &mut dim, &mut seen)?;
     }
     Ok(ClipIndex {
+        by_file: entries
+            .iter()
+            .enumerate()
+            .fold(HashMap::new(), |mut map, (i, entry)| {
+                map.entry(Arc::clone(&entry.file_name))
+                    .or_insert_with(Vec::new)
+                    .push(i);
+                map
+            }),
         entries,
         dim: dim.unwrap_or(512),
         file_count: seen.len(),
+    })
+}
+
+pub(crate) async fn load_face_index(db_dir: &Path, table_name: &str) -> Result<FaceIndex> {
+    let db = lancedb::connect(db_dir.to_string_lossy().as_ref())
+        .execute()
+        .await?;
+    let table = db.open_table(table_name).execute().await?;
+    let mut stream = table
+        .query()
+        .select(Select::columns(&[
+            "file_name",
+            "is_video",
+            "skip_processing",
+            "face_groups",
+        ]))
+        .execute()
+        .await?;
+    let mut face_entries = Vec::new();
+    let mut face_seen = HashSet::new();
+    while let Some(batch) = stream.try_next().await? {
+        parse_face_batch(&batch, &mut face_entries, &mut face_seen)?;
+    }
+    Ok(FaceIndex {
+        by_file: face_entries
+            .iter()
+            .enumerate()
+            .fold(HashMap::new(), |mut map, (i, entry)| {
+                map.entry(Arc::clone(&entry.file_name))
+                    .or_insert_with(Vec::new)
+                    .push(i);
+                map
+            }),
+        entries: face_entries,
+        file_count: face_seen.len(),
     })
 }
 
@@ -406,7 +450,6 @@ pub(crate) async fn load_supplemental_database_indices(
         "file_name",
         "is_video",
         "skip_processing",
-        "face_groups",
         "ocr_groups",
         "dedupe_match_file",
         "dedupe_similarity_pct",
@@ -430,15 +473,11 @@ pub(crate) async fn load_supplemental_database_indices(
             selected_columns.push(name);
         }
     }
-    let stream = table
+    let mut stream = table
         .query()
         .select(Select::columns(&selected_columns))
         .execute()
         .await?;
-    let batches: Vec<RecordBatch> = stream.try_collect().await?;
-
-    let mut face_entries = Vec::new();
-    let mut face_seen = HashSet::new();
 
     let mut ocr_entries = Vec::new();
     let mut ocr_seen = HashSet::new();
@@ -455,10 +494,8 @@ pub(crate) async fn load_supplemental_database_indices(
     let mut direct_root_by_file: HashMap<String, String> = HashMap::new();
     let mut skipped_processing_files = HashSet::new();
 
-    for batch in &batches {
-        // Parse Face
-        parse_face_batch(batch, &mut face_entries, &mut face_seen)?;
-
+    while let Some(batch) = stream.try_next().await? {
+        let batch = &batch;
         // Parse OCR
         parse_ocr_batch(batch, &mut ocr_entries, &mut ocr_seen)?;
 
@@ -703,11 +740,6 @@ pub(crate) async fn load_supplemental_database_indices(
         }
     }
 
-    let face_index = FaceIndex {
-        entries: face_entries,
-        file_count: face_seen.len(),
-    };
-
     let ocr_index = OcrIndex {
         entries: ocr_entries,
         file_count: ocr_seen.len(),
@@ -804,7 +836,6 @@ pub(crate) async fn load_supplemental_database_indices(
     }
 
     Ok(SupplementalDbData {
-        face_index,
         ocr_index,
         ocr_embedded_files: ocr_seen,
         similar_by_master,
@@ -1859,6 +1890,7 @@ mod semantic_date_tests {
             }))
             .collect();
         let index = ClipIndex {
+            by_file: HashMap::new(),
             entries,
             dim: 2,
             file_count: 502,
