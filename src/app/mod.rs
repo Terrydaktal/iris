@@ -80,24 +80,23 @@ pub(crate) use model::{
     ShutdownCleanup, SidePanelMode, SiftAlignAllResult, SiftInfo, SiftRepairResult, SimilarFile,
     SupplementalDbData, VideoFramePhash,
 };
+#[cfg(test)]
+pub(crate) use paths::file_matches_folder;
 pub(crate) use paths::{
-    MEDIA_INDEX_TABLE, db_filename_from_video_still_path, file_matches_folder, get_db_dir,
-    get_db_roots, is_video_path, load_or_discover_db_roots, open_in_dolphin_or_fallback,
-    partial_path_matches, resolve_media_indexer_dir, resolve_media_path,
-    resolve_on_demand_embeddings_script_path, resolve_source_path, resolve_video_still,
-    text_edit_enter_pressed,
+    MEDIA_INDEX_TABLE, db_filename_from_video_still_path, get_db_dir, get_db_roots, is_video_path,
+    load_or_discover_db_roots, open_in_dolphin_or_fallback, partial_path_matches,
+    resolve_media_indexer_dir, resolve_media_path, resolve_on_demand_embeddings_script_path,
+    resolve_source_path, resolve_video_still, text_edit_enter_pressed,
 };
 pub(crate) use platform::{
     get_system_disks, is_path_ai_backed, is_path_ai_backed_with_roots, normalized_path_for_match,
     path_matches_db_root,
 };
-pub(crate) use search::search_clip_ann;
-pub(crate) use search::search_face_ann;
 pub(crate) use search::{
-    FACE_MATCH_MIN_SCORE, collapse_sift_grouped_results, dot, draw_embedding_markers,
-    duplicate_database_detail_lines, load_clip_database_index, load_supplemental_database_indices,
-    oldest_duplicate_timestamps, search_face_index, search_index, search_ocr_index,
-    similarity_to_active, sort_semantic_results_by_order, string_col,
+    FACE_MATCH_MIN_SCORE, dot, draw_embedding_markers, duplicate_database_detail_lines,
+    load_clip_database_index, load_supplemental_database_indices, oldest_duplicate_timestamps,
+    search_face_index, search_ocr_index, similarity_to_active, sort_semantic_results_by_order,
+    string_col,
 };
 pub(crate) use viewer_assets::{
     IMAGE_VIEWER_TOP_BAR_HEIGHT, INITIAL_IMAGE_DISPLAY_HEIGHT, ViewerDetail, ViewerPreview,

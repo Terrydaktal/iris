@@ -1508,18 +1508,9 @@ impl ImageViewer {
                 if payload.generation != self.semantic_search_generation {
                     return;
                 }
-                let Some(indices) = &self.db_indices else {
-                    return;
-                };
                 let mut rows = payload.rows;
                 let mut source = self.pending_similarity_source.take();
                 let source_label = self.pending_similarity_label.take();
-                if let Some(source) = &source {
-                    rows.retain(|candidate| candidate.file_name != source.file_name);
-                }
-                if !payload.video_only {
-                    rows = collapse_sift_grouped_results(rows, &indices.sift_root_by_file);
-                }
                 let db_roots = get_db_roots();
                 if let Some(source) = source.as_mut() {
                     if source.media_path.is_none() {
@@ -1528,7 +1519,6 @@ impl ImageViewer {
                     if let Some(source_path) = &source.media_path {
                         self.db_filename_by_path
                             .insert(source_path.clone(), source.file_name.clone());
-                        rows.retain(|candidate| candidate.media_path.as_ref() != Some(source_path));
                     }
                     source.score = 1.0;
                 }
@@ -1541,7 +1531,22 @@ impl ImageViewer {
                     payload.indexed_items,
                     payload.folder_scope
                 );
-                self.apply_semantic_result_order(rows, payload.mode, status, source, ctx);
+                let pinned = source.is_some();
+                if let Some(mut source) = source {
+                    source.rank = 1;
+                    for row in &mut rows {
+                        row.rank += 1;
+                    }
+                    rows.insert(0, source);
+                }
+                if self.semantic_result_order == SemanticResultOrder::BestMatch {
+                    self.replace_semantic_results(rows);
+                    self.semantic_results_mode = Some(payload.mode);
+                    self.semantic_status = status;
+                } else {
+                    let rows = Arc::new(rows);
+                    self.apply_semantic_result_order(rows, payload.mode, status, pinned, ctx);
+                }
                 ctx.request_repaint();
             }
             Ok(Err(error)) => {
@@ -1568,16 +1573,10 @@ impl ImageViewer {
                 {
                     return;
                 }
-                for row in &payload.rows {
-                    if let Some(path) = &row.media_path {
-                        self.db_filename_by_path
-                            .insert(path.clone(), row.file_name.clone());
-                    }
-                }
                 self.replace_semantic_results(payload.rows);
                 self.semantic_results_mode = Some(payload.mode);
                 self.semantic_status = format!(
-                    "{} Date ordering completed in {} ms.",
+                    "{} Ordering completed in {} ms.",
                     payload.status, payload.took_ms
                 );
                 ctx.request_repaint();

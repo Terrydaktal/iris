@@ -39,11 +39,26 @@ fn db_filename_for_search(
     None
 }
 
-fn attach_semantic_source_paths(mut rows: Vec<SearchResult>) -> Vec<SearchResult> {
+pub(crate) fn prepare_search_rows(
+    mut rows: Vec<SearchResult>,
+    sift: Option<&HashMap<String, String>>,
+    source: Option<&SearchResult>,
+) -> Vec<SearchResult> {
+    if let Some(source) = source {
+        rows.retain(|row| row.file_name != source.file_name);
+    }
+    if let Some(sift) = sift {
+        rows = crate::app::search::collapse_sift_grouped_results(rows, sift);
+    }
+
     let roots = get_db_roots();
     for row in &mut rows {
         row.media_path = resolve_source_path(&roots, &row.file_name).ok();
     }
+    if let Some(path) = source.and_then(|source| source.media_path.as_ref()) {
+        rows.retain(|row| row.media_path.as_ref() != Some(path));
+    }
+    sort_semantic_results_by_order(&mut rows, SemanticResultOrder::BestMatch, None);
     rows
 }
 
@@ -70,20 +85,20 @@ pub(super) fn encode_clip_text(
 }
 
 impl ImageViewer {
-    pub(crate) fn replace_semantic_results(&mut self, rows: impl Into<Arc<[SearchResult]>>) {
+    pub(crate) fn replace_semantic_results(&mut self, rows: impl Into<Arc<Vec<SearchResult>>>) {
         self.semantic_results = rows.into();
         self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
         self.semantic_gallery_cache_key = None;
     }
 
     pub(crate) fn clear_semantic_results(&mut self) {
-        self.semantic_results = Arc::from([]);
+        self.semantic_results = Arc::default();
         self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
         self.semantic_gallery_cache_key = None;
     }
 
-    pub(crate) fn take_semantic_results(&mut self) -> Vec<SearchResult> {
-        let rows = std::mem::take(&mut self.semantic_results).to_vec();
+    pub(crate) fn take_semantic_results(&mut self) -> Arc<Vec<SearchResult>> {
+        let rows = std::mem::take(&mut self.semantic_results);
         self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
         self.semantic_gallery_cache_key = None;
         rows
@@ -99,9 +114,17 @@ impl ImageViewer {
 
     pub(crate) fn invalidate_background_searches(&mut self) {
         self.semantic_search_generation = self.semantic_search_generation.wrapping_add(1);
+        self.search_token.store(
+            self.semantic_search_generation,
+            std::sync::atomic::Ordering::Release,
+        );
         self.semantic_search_rx = None;
         self.cancel_semantic_date_sort();
         self.filename_search_generation = self.filename_search_generation.wrapping_add(1);
+        self.filename_search_token.store(
+            self.filename_search_generation,
+            std::sync::atomic::Ordering::Release,
+        );
         self.filename_search_rx = None;
         self.pending_similarity_source = None;
         self.pending_similarity_label = None;
@@ -109,88 +132,67 @@ impl ImageViewer {
 
     pub(crate) fn apply_semantic_result_order(
         &mut self,
-        mut rows: Vec<SearchResult>,
+        rows: Arc<Vec<SearchResult>>,
         mode: SearchMode,
         status: String,
-        source: Option<SearchResult>,
+        pinned: bool,
         ctx: &egui::Context,
     ) {
         self.cancel_semantic_date_sort();
-
-        if self.semantic_result_order == SemanticResultOrder::BestMatch {
-            sort_semantic_results_by_order(&mut rows, self.semantic_result_order, None);
-            if let Some(source) = source {
-                rows.insert(0, source);
-            }
-            for (index, row) in rows.iter_mut().enumerate() {
-                row.rank = index + 1;
-            }
-            self.replace_semantic_results(rows);
-            self.semantic_results_mode = Some(mode);
-            self.semantic_status = status;
-            return;
-        }
-
         let Some(indices) = self.db_indices.as_ref() else {
-            self.semantic_status = "AI database index is not loaded yet.".to_string();
             return;
         };
         let duplicate_date_index = indices.duplicate_date_index();
         let db_roots = get_db_roots();
         let order = self.semantic_result_order;
-        let generation = self.semantic_date_sort_generation.wrapping_add(1);
-        self.semantic_date_sort_generation = generation;
-        self.semantic_date_sort_token
-            .store(generation, std::sync::atomic::Ordering::Release);
+        let generation = self.semantic_date_sort_generation;
         let generation_token = Arc::clone(&self.semantic_date_sort_token);
         let (tx, rx) = std::sync::mpsc::channel();
         self.semantic_date_sort_rx = Some(rx);
-
-        let mut provisional = rows.clone();
-        sort_semantic_results_by_order(&mut provisional, SemanticResultOrder::BestMatch, None);
-        if let Some(source) = source.as_ref() {
-            provisional.insert(0, source.clone());
-        }
-        for (index, row) in provisional.iter_mut().enumerate() {
-            row.rank = index + 1;
-        }
-        self.replace_semantic_results(provisional);
-        self.semantic_results_mode = Some(mode);
-        self.semantic_status = format!(
-            "{status} Sorting {} result(s) by date in the background...",
-            rows.len()
-        );
-
+        self.semantic_status = format!("{status} Reordering {} results...", rows.len());
         let ctx_clone = ctx.clone();
         let diagnostics = self.diagnostics.clone();
         std::thread::spawn(move || {
-            let task = diagnostics.task_guard("semantic_date_sort");
+            let task = diagnostics.task_guard("semantic_result_order");
             let started = Instant::now();
-            let Some(oldest_duplicate_dates) = oldest_duplicate_timestamps(
-                &rows,
-                &duplicate_date_index,
-                &db_roots,
-                &generation_token,
-                generation,
-            ) else {
-                task.complete();
-                return;
+            let dates = if order == SemanticResultOrder::BestMatch {
+                None
+            } else {
+                let Some(dates) = oldest_duplicate_timestamps(
+                    &rows,
+                    &duplicate_date_index,
+                    &db_roots,
+                    &generation_token,
+                    generation,
+                ) else {
+                    return;
+                };
+                Some(dates)
             };
-            sort_semantic_results_by_order(&mut rows, order, Some(&oldest_duplicate_dates));
-            if let Some(source) = source {
-                rows.insert(0, source);
+            let mut permutation = (0..rows.len()).collect::<Vec<_>>();
+            let start = usize::from(pinned && !permutation.is_empty());
+            permutation[start..].sort_unstable_by(|&a, &b| {
+                crate::app::search::compare_semantic_rows(&rows[a], &rows[b], order, dates.as_ref())
+            });
+            if generation_token.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return;
             }
-            for (index, row) in rows.iter_mut().enumerate() {
-                row.rank = index + 1;
-            }
-            let took_ms = started.elapsed().as_millis();
+            let rows = permutation
+                .into_iter()
+                .enumerate()
+                .map(|(i, position)| {
+                    let mut row = rows[position].clone();
+                    row.rank = i + 1;
+                    row
+                })
+                .collect();
             let _ = tx.send(SemanticDateSortWorkerResult {
                 generation,
                 order,
                 mode,
                 rows,
                 status,
-                took_ms,
+                took_ms: started.elapsed().as_millis(),
             });
             ctx_clone.request_repaint();
             task.complete();
@@ -308,6 +310,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn apply_search_snapshot(&mut self, snapshot: SearchSnapshot, ctx: &egui::Context) {
+        self.invalidate_background_searches();
         let stale_filenames = snapshot.gallery_scan_generation != self.gallery_scan_generation;
         self.semantic_query = snapshot.semantic_query;
         self.applied_filename_query = snapshot.applied_filename_query;
@@ -370,6 +373,10 @@ impl ImageViewer {
     pub(crate) fn restart_filename_search(&mut self) {
         if self.applied_filename_query.is_empty() {
             self.filename_search_generation = self.filename_search_generation.wrapping_add(1);
+            self.filename_search_token.store(
+                self.filename_search_generation,
+                std::sync::atomic::Ordering::Release,
+            );
             self.filename_search_rx = None;
             self.filename_search_results = None;
             self.semantic_status = "Filename filter cleared.".to_string();
@@ -391,6 +398,9 @@ impl ImageViewer {
         let generation = self.filename_search_generation.wrapping_add(1);
         let gallery_generation = self.gallery_scan_generation;
         self.filename_search_generation = generation;
+        self.filename_search_token
+            .store(generation, std::sync::atomic::Ordering::Release);
+        let token = Arc::clone(&self.filename_search_token);
         self.filename_search_results = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.filename_search_rx = Some(rx);
@@ -402,6 +412,11 @@ impl ImageViewer {
             let query_basename = query.rsplit('/').next().filter(|name| name.contains('.'));
             let mut matches = Vec::new();
             for (index, path) in paths.iter().enumerate() {
+                if index % 1024 == 0
+                    && token.load(std::sync::atomic::Ordering::Acquire) != generation
+                {
+                    return;
+                }
                 let matched = if query_is_path {
                     if query_basename.is_some_and(|query_name| {
                         !path
@@ -672,11 +687,13 @@ impl ImageViewer {
         let match_threshold = self.semantic_match_threshold;
         let video_only = self.semantic_video_only;
         let indexed_items = indices.clip_index.entries.len();
+        let sift = Arc::clone(&indices.sift_root_by_file);
         let clip_index = Arc::clone(&indices.clip_index);
-        let db_dir = get_db_dir();
         let folder_scope = folder_scope.to_string();
         let generation = self.semantic_search_generation.wrapping_add(1);
         self.semantic_search_generation = generation;
+        self.search_token
+            .store(generation, std::sync::atomic::Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel();
         self.semantic_search_rx = Some(rx);
         self.clear_semantic_results();
@@ -685,11 +702,14 @@ impl ImageViewer {
         self.pending_similarity_label = None;
         self.semantic_status = "Searching CLIP index...".to_string();
         let ctx_clone = ctx.clone();
+        let token = Arc::clone(&self.search_token);
         let diagnostics = self.diagnostics.clone();
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("clip_search");
             let vector = (|| -> Result<Vec<f32>> {
-                let vector = encode_clip_text(&encoder, &q, || false)?;
+                let vector = encode_clip_text(&encoder, &q, || {
+                    token.load(std::sync::atomic::Ordering::Acquire) != generation
+                })?;
                 if vector.len() != clip_index.dim {
                     bail!(
                         "Query dim {} does not match index dim {}",
@@ -708,41 +728,28 @@ impl ImageViewer {
                 }
             };
             let started = Instant::now();
-            let ann_result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|runtime| {
-                    runtime
-                        .block_on(search_clip_ann(
-                            &db_dir,
-                            MEDIA_INDEX_TABLE,
-                            &query_vector,
-                            video_only,
-                            &folder_scope,
-                            match_threshold,
-                        ))
-                        .ok()
-                });
-            let rows = ann_result.unwrap_or_else(|| {
-                search_index(
-                    &clip_index,
-                    &query_vector,
-                    match_threshold,
-                    video_only,
-                    &folder_scope,
-                )
-            });
+            let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
+            let rows = crate::app::search::search_index_in_roots(
+                &clip_index,
+                &query_vector,
+                match_threshold,
+                video_only,
+                &folder_scope,
+                &get_db_roots(),
+                &cancelled,
+            );
+            if cancelled() {
+                return;
+            }
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Clip,
-                rows: attach_semantic_source_paths(rows),
+                rows: prepare_search_rows(rows, (!video_only).then_some(sift.as_ref()), None),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
                 folder_scope,
                 display_label: "CLIP".to_string(),
-                video_only,
             }));
             ctx_clone.request_repaint();
             task.complete();
@@ -800,10 +807,13 @@ impl ImageViewer {
         let match_threshold = self.semantic_match_threshold;
         let video_only = self.semantic_video_only;
         let indexed_items = indices.ocr_index.entries.len();
+        let sift = Arc::clone(&indices.sift_root_by_file);
         let ocr_index = Arc::clone(&indices.ocr_index);
         let folder_scope = folder_scope.to_string();
         let generation = self.semantic_search_generation.wrapping_add(1);
         self.semantic_search_generation = generation;
+        self.search_token
+            .store(generation, std::sync::atomic::Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel();
         self.semantic_search_rx = Some(rx);
         self.clear_semantic_results();
@@ -812,21 +822,32 @@ impl ImageViewer {
         self.pending_similarity_label = None;
         self.semantic_status = "Searching OCR index...".to_string();
         let ctx_clone = ctx.clone();
+        let token = Arc::clone(&self.search_token);
         let diagnostics = self.diagnostics.clone();
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("ocr_search");
             let started = Instant::now();
-            let rows = search_ocr_index(&ocr_index, &q, match_threshold, video_only, &folder_scope);
+            let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
+            let rows = search_ocr_index(
+                &ocr_index,
+                &q,
+                match_threshold,
+                video_only,
+                &folder_scope,
+                &cancelled,
+            );
+            if cancelled() {
+                return;
+            }
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Ocr,
-                rows: attach_semantic_source_paths(rows),
+                rows: prepare_search_rows(rows, (!video_only).then_some(sift.as_ref()), None),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
                 folder_scope,
                 display_label: "OCR".to_string(),
-                video_only,
             }));
             ctx_clone.request_repaint();
             task.complete();
@@ -872,10 +893,13 @@ impl ImageViewer {
         let match_threshold = self.semantic_match_threshold;
         let clip_index = Arc::clone(&indices.clip_index);
         let indexed_items = clip_index.entries.len();
-        let db_dir = get_db_dir();
+        let sift = Arc::clone(&indices.sift_root_by_file);
+        let source_for_worker = source.clone();
         let label = label.to_string();
         let generation = self.semantic_search_generation.wrapping_add(1);
         self.semantic_search_generation = generation;
+        self.search_token
+            .store(generation, std::sync::atomic::Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel();
         self.semantic_search_rx = Some(rx);
         self.pending_similarity_source = source;
@@ -888,39 +912,33 @@ impl ImageViewer {
             .lock()
             .ok()
             .and_then(|lock| lock.as_ref().cloned());
+        let token = Arc::clone(&self.search_token);
         let diagnostics = self.diagnostics.clone();
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("clip_similarity_search");
             let started = Instant::now();
-            let ann_result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|runtime| {
-                    runtime
-                        .block_on(search_clip_ann(
-                            &db_dir,
-                            MEDIA_INDEX_TABLE,
-                            &query_vector,
-                            false,
-                            "",
-                            match_threshold,
-                        ))
-                        .ok()
-                });
-            let rows = ann_result.unwrap_or_else(|| {
-                search_index(&clip_index, &query_vector, match_threshold, false, "")
-            });
+            let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
+            let rows = crate::app::search::search_index_in_roots(
+                &clip_index,
+                &query_vector,
+                match_threshold,
+                false,
+                "",
+                &get_db_roots(),
+                &cancelled,
+            );
+            if cancelled() {
+                return;
+            }
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Clip,
-                rows: attach_semantic_source_paths(rows),
+                rows: prepare_search_rows(rows, Some(&sift), source_for_worker.as_ref()),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
                 folder_scope: label.to_string(),
                 display_label: "CLIP-similar".to_string(),
-                video_only: false,
             }));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -1021,11 +1039,13 @@ impl ImageViewer {
         }
         let face_index = Arc::clone(&indices.face_index);
         let indexed_items = face_index.entries.len();
+        let sift = Arc::clone(&indices.sift_root_by_file);
         let query_count = query_faces.len();
         let label = label.to_string();
-        let db_dir = get_db_dir();
         let generation = self.semantic_search_generation.wrapping_add(1);
         self.semantic_search_generation = generation;
+        self.search_token
+            .store(generation, std::sync::atomic::Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel();
         self.semantic_search_rx = Some(rx);
         self.clear_semantic_results();
@@ -1039,37 +1059,26 @@ impl ImageViewer {
             .lock()
             .ok()
             .and_then(|lock| lock.as_ref().cloned());
+        let token = Arc::clone(&self.search_token);
         let diagnostics = self.diagnostics.clone();
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("face_similarity_search");
             let started = Instant::now();
-            let ann_result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|runtime| {
-                    runtime
-                        .block_on(search_face_ann(
-                            &db_dir,
-                            MEDIA_INDEX_TABLE,
-                            &query_faces,
-                            FACE_MATCH_MIN_SCORE,
-                        ))
-                        .ok()
-                });
-            let rows = ann_result.unwrap_or_else(|| {
-                search_face_index(&face_index, &query_faces, FACE_MATCH_MIN_SCORE)
-            });
+            let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
+            let rows =
+                search_face_index(&face_index, &query_faces, FACE_MATCH_MIN_SCORE, &cancelled);
+            if cancelled() {
+                return;
+            }
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Clip,
-                rows: attach_semantic_source_paths(rows),
+                rows: prepare_search_rows(rows, Some(&sift), None),
                 match_threshold: FACE_MATCH_MIN_SCORE,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
                 folder_scope: label.clone(),
                 display_label: format!("person ({label})"),
-                video_only: false,
             }));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();

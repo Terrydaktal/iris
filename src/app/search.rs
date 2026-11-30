@@ -226,215 +226,6 @@ pub(crate) async fn load_face_index(db_dir: &Path, table_name: &str) -> Result<F
     })
 }
 
-/// Query the media indexer's dedicated CLIP ANN table. The base table remains
-/// the source of truth, while this narrow table avoids loading every embedding
-/// into the UI process just to answer an interactive search.
-pub(crate) async fn search_clip_ann(
-    db_dir: &Path,
-    table_name: &str,
-    query: &[f32],
-    video_only: bool,
-    folder_filter: &str,
-    min_score: f32,
-) -> Result<Vec<SearchResult>> {
-    if video_only || !folder_filter.trim().is_empty() {
-        bail!("CLIP ANN cannot apply the requested media or folder filter");
-    }
-    let db = lancedb::connect(db_dir.to_string_lossy().as_ref())
-        .execute()
-        .await?;
-    let ann_table_name = format!("{table_name}_clip_ann");
-    let table_names = db.table_names().execute().await?;
-    if !table_names.iter().any(|name| name == &ann_table_name) {
-        bail!("ANN table {ann_table_name} is not available");
-    }
-    let table = db.open_table(&ann_table_name).execute().await?;
-    // LanceDB requires an explicit limit for nearest-neighbor queries. Use the
-    // complete table size so the threshold, rather than an arbitrary top-K,
-    // decides which matches are returned.
-    let row_count = table.count_rows(None).await?;
-    let mut stream = table
-        .query()
-        .select(Select::columns(&[
-            "file_name",
-            "timestamp_sec",
-            "_distance",
-        ]))
-        .nearest_to(query.to_vec())?
-        .distance_type(lancedb::DistanceType::Cosine)
-        .limit(row_count.max(1))
-        .execute()
-        .await?;
-    let db_roots = get_db_roots();
-    let mut best_by_file: HashMap<String, (f32, bool, f32)> = HashMap::new();
-    while let Some(batch) = stream.try_next().await? {
-        let file_names = batch
-            .column_by_name("file_name")
-            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
-            .ok_or_else(|| anyhow!("CLIP ANN result has no file_name column"))?;
-        let timestamps = batch
-            .column_by_name("timestamp_sec")
-            .and_then(|column| column.as_any().downcast_ref::<Float32Array>());
-        let distances = batch
-            .column_by_name("_distance")
-            .and_then(|column| column.as_any().downcast_ref::<Float32Array>());
-        for row in 0..batch.num_rows() {
-            if file_names.is_null(row) {
-                continue;
-            }
-            let file_name = file_names.value(row).to_string();
-            let is_video = is_video_path(Path::new(&file_name));
-            if video_only && !is_video {
-                continue;
-            }
-            if !folder_filter.is_empty()
-                && !file_matches_folder(&file_name, folder_filter, &db_roots)
-            {
-                continue;
-            }
-            let distance = distances
-                .filter(|array| !array.is_null(row))
-                .map(|array| array.value(row))
-                .unwrap_or(1.0);
-            let score = 1.0 - distance;
-            if score < min_score {
-                continue;
-            }
-            let timestamp_sec = timestamps
-                .filter(|array| !array.is_null(row))
-                .map(|array| array.value(row))
-                .unwrap_or(0.0);
-            best_by_file
-                .entry(file_name)
-                .and_modify(|best| {
-                    if score > best.0 {
-                        *best = (score, is_video, timestamp_sec);
-                    }
-                })
-                .or_insert((score, is_video, timestamp_sec));
-        }
-    }
-    let mut rows: Vec<_> = best_by_file
-        .into_iter()
-        .map(
-            |(file_name, (score, is_video, timestamp_sec))| SearchResult {
-                rank: 0,
-                score,
-                file_name,
-                is_video,
-                timestamp_sec,
-                media_path: None,
-                ocr_term_hits: 0,
-                ocr_query_terms: 0,
-                ocr_phrase_query: false,
-            },
-        )
-        .collect();
-    rows.sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
-    for (idx, row) in rows.iter_mut().enumerate() {
-        row.rank = idx + 1;
-    }
-    Ok(rows)
-}
-
-pub(crate) async fn search_face_ann(
-    db_dir: &Path,
-    table_name: &str,
-    query_vectors: &[Vec<f32>],
-    min_score: f32,
-) -> Result<Vec<SearchResult>> {
-    if query_vectors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let db = lancedb::connect(db_dir.to_string_lossy().as_ref())
-        .execute()
-        .await?;
-    let ann_table_name = format!("{table_name}_face_ann");
-    let table_names = db.table_names().execute().await?;
-    if !table_names.iter().any(|name| name == &ann_table_name) {
-        bail!("ANN table {ann_table_name} is not available");
-    }
-    let table = db.open_table(&ann_table_name).execute().await?;
-    // Query every stored face vector; the caller's score threshold is the
-    // result filter, not a hidden candidate cap.
-    let row_count = table.count_rows(None).await?;
-    let mut best_by_file: HashMap<String, (f32, bool, f32)> = HashMap::new();
-    for query_vector in query_vectors {
-        let mut stream = table
-            .query()
-            .select(Select::columns(&[
-                "file_name",
-                "timestamp_sec",
-                "_distance",
-            ]))
-            .nearest_to(query_vector.clone())?
-            .distance_type(lancedb::DistanceType::Cosine)
-            .limit(row_count)
-            .execute()
-            .await?;
-        while let Some(batch) = stream.try_next().await? {
-            let file_names = batch
-                .column_by_name("file_name")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
-                .ok_or_else(|| anyhow!("face ANN result has no file_name column"))?;
-            let timestamps = batch
-                .column_by_name("timestamp_sec")
-                .and_then(|column| column.as_any().downcast_ref::<Float32Array>());
-            let distances = batch
-                .column_by_name("_distance")
-                .and_then(|column| column.as_any().downcast_ref::<Float32Array>());
-            for row in 0..batch.num_rows() {
-                if file_names.is_null(row) {
-                    continue;
-                }
-                let file_name = file_names.value(row).to_string();
-                let distance = distances
-                    .filter(|array| !array.is_null(row))
-                    .map(|array| array.value(row))
-                    .unwrap_or(1.0);
-                let score = 1.0 - distance;
-                if score < min_score {
-                    continue;
-                }
-                let timestamp_sec = timestamps
-                    .filter(|array| !array.is_null(row))
-                    .map(|array| array.value(row))
-                    .unwrap_or(0.0);
-                let is_video = is_video_path(Path::new(&file_name));
-                best_by_file
-                    .entry(file_name)
-                    .and_modify(|best| {
-                        if score > best.0 {
-                            *best = (score, is_video, timestamp_sec);
-                        }
-                    })
-                    .or_insert((score, is_video, timestamp_sec));
-            }
-        }
-    }
-    let mut rows: Vec<_> = best_by_file
-        .into_iter()
-        .map(
-            |(file_name, (score, is_video, timestamp_sec))| SearchResult {
-                rank: 0,
-                score,
-                file_name,
-                is_video,
-                timestamp_sec,
-                media_path: None,
-                ocr_term_hits: 0,
-                ocr_query_terms: 0,
-                ocr_phrase_query: false,
-            },
-        )
-        .collect();
-    rows.sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
-    for (idx, row) in rows.iter_mut().enumerate() {
-        row.rank = idx + 1;
-    }
-    Ok(rows)
-}
-
 pub(crate) async fn load_supplemental_database_indices(
     db_dir: &Path,
     table_name: &str,
@@ -1214,6 +1005,7 @@ pub(crate) fn normalize_in_place(vector: &mut [f32]) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn search_index(
     index: &ClipIndex,
     query: &[f32],
@@ -1222,26 +1014,48 @@ pub(crate) fn search_index(
     folder_filter: &str,
 ) -> Vec<SearchResult> {
     let db_roots = get_db_roots();
+    search_index_in_roots(
+        index,
+        query,
+        min_score,
+        video_only,
+        folder_filter,
+        &db_roots,
+        &|| false,
+    )
+}
+
+pub(crate) fn search_index_in_roots(
+    index: &ClipIndex,
+    query: &[f32],
+    min_score: f32,
+    video_only: bool,
+    folder_filter: &str,
+    db_roots: &HashMap<String, PathBuf>,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> Vec<SearchResult> {
+    let folder = super::paths::FolderMatcher::new(folder_filter, db_roots);
     let merged = index
         .entries
         .par_chunks(4096)
         .map(|chunk| {
-            let mut local: HashMap<String, (f32, bool, f32)> = HashMap::new();
+            let mut local: HashMap<&str, (f32, bool, f32)> = HashMap::new();
+            if cancelled() {
+                return local;
+            }
             for entry in chunk {
                 if video_only && !entry.is_video {
                     continue;
                 }
-                if !folder_filter.is_empty()
-                    && !file_matches_folder(&entry.file_name, folder_filter, &db_roots)
-                {
+                if !folder.matches(&entry.file_name) {
                     continue;
                 }
                 let score = dot(query, &entry.vector);
-                if score < min_score {
+                if !score.is_finite() || score < min_score {
                     continue;
                 }
                 local
-                    .entry(entry.file_name.to_string())
+                    .entry(entry.file_name.as_ref())
                     .and_modify(|best| {
                         if score > best.0 {
                             *best = (score, entry.is_video, entry.timestamp_sec);
@@ -1270,7 +1084,7 @@ pub(crate) fn search_index(
             |(file_name, (score, is_video, timestamp_sec))| SearchResult {
                 rank: 0,
                 score,
-                file_name,
+                file_name: file_name.to_owned(),
                 is_video,
                 timestamp_sec,
                 media_path: None,
@@ -1281,7 +1095,11 @@ pub(crate) fn search_index(
         )
         .collect();
 
-    rows.sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+    rows.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
     for (idx, row) in rows.iter_mut().enumerate() {
         row.rank = idx + 1;
     }
@@ -1561,6 +1379,35 @@ pub(crate) fn oldest_duplicate_timestamps(
     )
 }
 
+pub(crate) fn compare_semantic_rows(
+    left: &SearchResult,
+    right: &SearchResult,
+    order: SemanticResultOrder,
+    dates: Option<&HashMap<String, Option<i64>>>,
+) -> Ordering {
+    let compare = if order == SemanticResultOrder::BestMatch {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(Ordering::Equal)
+    } else {
+        let date = |row: &SearchResult| {
+            dates
+                .and_then(|dates| dates.get(&row.file_name))
+                .copied()
+                .flatten()
+        };
+        match (date(left), date(right)) {
+            (Some(a), Some(b)) if order == SemanticResultOrder::DateDescending => b.cmp(&a),
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    };
+    compare.then_with(|| left.file_name.cmp(&right.file_name))
+}
+
 pub(crate) fn sort_semantic_results_by_order(
     rows: &mut Vec<SearchResult>,
     order: SemanticResultOrder,
@@ -1611,6 +1458,7 @@ pub(crate) fn search_ocr_index(
     min_score: f32,
     video_only: bool,
     folder_filter: &str,
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<SearchResult> {
     let query_trimmed = query.trim();
     if query_trimmed.is_empty() {
@@ -1637,7 +1485,7 @@ pub(crate) fn search_ocr_index(
     }
     let query_term_count = terms.len();
     let require_phrase_match = query_is_quoted;
-    let db_roots = get_db_roots();
+    let folder = super::paths::FolderMatcher::new(folder_filter, &get_db_roots());
 
     let merged = index
         .entries
@@ -1645,16 +1493,20 @@ pub(crate) fn search_ocr_index(
         .map(|chunk| {
             let mut local: HashMap<String, (f32, f32, bool, f32, usize, usize, bool)> =
                 HashMap::new();
+            if cancelled() {
+                return local;
+            }
             for entry in chunk {
                 if video_only && !entry.is_video {
                     continue;
                 }
-                if !folder_filter.is_empty()
-                    && !file_matches_folder(&entry.file_name, folder_filter, &db_roots)
-                {
+                if !folder.matches(&entry.file_name) {
                     continue;
                 }
                 let phrase_hit = entry.text_lower.contains(query_lower.as_str());
+                if require_phrase_match && !phrase_hit {
+                    continue;
+                }
                 let term_hits = terms
                     .iter()
                     .filter(|term| entry.text_lower.contains(**term))
@@ -1768,6 +1620,7 @@ pub(crate) fn search_face_index(
     index: &FaceIndex,
     query_vectors: &[Vec<f32>],
     min_score: f32,
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<SearchResult> {
     if query_vectors.is_empty() {
         return Vec::new();
@@ -1777,6 +1630,9 @@ pub(crate) fn search_face_index(
         .par_chunks(4096)
         .map(|chunk| {
             let mut local: HashMap<String, (f32, bool, f32)> = HashMap::new();
+            if cancelled() {
+                return local;
+            }
             for entry in chunk {
                 let score = query_vectors
                     .iter()
@@ -1833,34 +1689,28 @@ pub(crate) fn search_face_index(
 }
 
 pub(crate) fn collapse_sift_grouped_results(
-    mut rows: Vec<SearchResult>,
+    rows: Vec<SearchResult>,
     sift_root_by_file: &HashMap<String, String>,
 ) -> Vec<SearchResult> {
-    let mut rows_by_group: HashMap<String, Vec<SearchResult>> = HashMap::new();
-    for row in rows.drain(..) {
-        let group_key = if row.is_video {
-            row.file_name.clone()
-        } else {
-            sift_root_by_file
-                .get(row.file_name.as_str())
-                .cloned()
-                .unwrap_or_else(|| row.file_name.clone())
+    if sift_root_by_file.is_empty() {
+        return rows;
+    }
+    let mut winners = HashMap::new();
+    let mut collapsed: Vec<SearchResult> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(group) = (!row.is_video)
+            .then(|| sift_root_by_file.get(&row.file_name))
+            .flatten()
+        else {
+            collapsed.push(row);
+            continue;
         };
-        rows_by_group.entry(group_key).or_default().push(row);
-    }
-    let mut collapsed: Vec<SearchResult> = Vec::with_capacity(rows_by_group.len());
-    for (_group_key, group_rows) in rows_by_group {
-        let mut best = group_rows[0].clone();
-        for row in &group_rows[1..] {
-            if row.score > best.score {
-                best = row.clone();
-            }
+        let position: &mut usize = winners.entry(group).or_insert(collapsed.len());
+        if *position == collapsed.len() {
+            collapsed.push(row);
+        } else if row.score > collapsed[*position].score {
+            collapsed[*position] = row;
         }
-        collapsed.push(best);
-    }
-    collapsed.sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
-    for (idx, row) in collapsed.iter_mut().enumerate() {
-        row.rank = idx + 1;
     }
     collapsed
 }
@@ -1922,7 +1772,7 @@ mod semantic_date_tests {
             file_count: 2,
         };
 
-        let rows = search_ocr_index(&index, "word1 word2", 1.0, false, "");
+        let rows = search_ocr_index(&index, "word1 word2", 1.0, false, "", &|| false);
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].file_name, "two-terms.jpg");

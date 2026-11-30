@@ -399,8 +399,7 @@ impl ImageViewer {
                         rows,
                         mode,
                         status,
-                        None,
-                        ctx,
+                        false, ctx,
                     );
                 }
             }

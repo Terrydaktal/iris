@@ -176,6 +176,8 @@ impl ImageViewer {
 
             // AI Explorer defaults
             clip_encoder: Arc::default(),
+            filename_search_token: Arc::default(),
+            search_token: Arc::default(),
             faces_loaded: false,
             face_index_rx: None,
             db_loaded: false,
@@ -203,7 +205,7 @@ impl ImageViewer {
             semantic_video_only: false,
             semantic_result_order: SemanticResultOrder::BestMatch,
             semantic_mode: SearchMode::Filename,
-            semantic_results: Arc::from([]),
+            semantic_results: Arc::default(),
             semantic_results_revision: 0,
             semantic_gallery_cache_key: None,
             semantic_gallery_indices: Arc::from([]),
@@ -441,7 +443,7 @@ impl ImageViewer {
                         let status =
                             "Supplemental duplicate indexes loaded; refreshing date order."
                                 .to_string();
-                        self.apply_semantic_result_order(rows, mode, status, None, &ctx);
+                        self.apply_semantic_result_order(rows, mode, status, false, &ctx);
                     }
                 }
                 self.run_pending_db_request(true);

@@ -54,7 +54,7 @@ pub(crate) struct SearchSnapshot {
     pub(crate) semantic_video_only: bool,
     pub(crate) semantic_result_order: SemanticResultOrder,
     pub(crate) semantic_mode: SearchMode,
-    pub(crate) semantic_results: Arc<[SearchResult]>,
+    pub(crate) semantic_results: Arc<Vec<SearchResult>>,
     pub(crate) semantic_results_mode: Option<SearchMode>,
     pub(crate) semantic_status: String,
 }
@@ -65,7 +65,7 @@ pub(crate) struct GalleryImageSnapshot {
     pub(crate) current_index: usize,
     pub(crate) navigation_indices: Option<GalleryIndices>,
     pub(crate) navigation_paths: Option<Arc<Vec<PathBuf>>>,
-    pub(crate) navigation_semantic: Option<Arc<[SearchResult]>>,
+    pub(crate) navigation_semantic: Option<Arc<Vec<SearchResult>>>,
     pub(crate) navigation_position: usize,
 }
 
@@ -265,7 +265,6 @@ pub(crate) struct SemanticSearchWorkerResult {
     pub(crate) indexed_items: usize,
     pub(crate) folder_scope: String,
     pub(crate) display_label: String,
-    pub(crate) video_only: bool,
 }
 
 pub(crate) struct SemanticDateSortWorkerResult {
@@ -546,6 +545,8 @@ pub(crate) struct ImageViewer {
     pub(crate) video_duration_rx: std::sync::mpsc::Receiver<(PathBuf, Option<VideoMetadata>)>,
     pub(crate) video_duration_tx: std::sync::mpsc::Sender<(PathBuf, Option<VideoMetadata>)>,
     pub(crate) clip_encoder: Arc<Mutex<Option<ClipTextEncoder>>>,
+    pub(crate) filename_search_token: Arc<AtomicU64>,
+    pub(crate) search_token: Arc<AtomicU64>,
     pub(crate) faces_loaded: bool,
     pub(crate) face_index_rx: Option<Receiver<Result<FaceIndex, String>>>,
     pub(crate) db_loaded: bool,
@@ -564,7 +565,7 @@ pub(crate) struct ImageViewer {
     pub(crate) gallery_filtered_indices: Arc<[usize]>,
     pub(crate) gallery_navigation_indices: Option<GalleryIndices>,
     pub(crate) gallery_navigation_paths: Option<Arc<Vec<PathBuf>>>,
-    pub(crate) gallery_navigation_semantic: Option<Arc<[SearchResult]>>,
+    pub(crate) gallery_navigation_semantic: Option<Arc<Vec<SearchResult>>>,
     pub(crate) gallery_navigation_position: usize,
     pub(crate) applied_filename_query: String,
     pub(crate) filename_search_results: Option<Vec<usize>>,
@@ -573,7 +574,7 @@ pub(crate) struct ImageViewer {
     pub(crate) semantic_video_only: bool,
     pub(crate) semantic_result_order: SemanticResultOrder,
     pub(crate) semantic_mode: SearchMode,
-    pub(crate) semantic_results: Arc<[SearchResult]>,
+    pub(crate) semantic_results: Arc<Vec<SearchResult>>,
     pub(crate) semantic_results_revision: u64,
     pub(crate) semantic_gallery_cache_key: Option<(u64, bool)>,
     pub(crate) semantic_gallery_indices: Arc<[usize]>,

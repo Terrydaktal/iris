@@ -464,64 +464,88 @@ pub(crate) fn get_db_roots() -> HashMap<String, PathBuf> {
     roots
 }
 
+pub(crate) struct FolderMatcher {
+    folder: String,
+    path_like: bool,
+    prefix: String,
+    interior: String,
+    roots: HashMap<String, String>,
+}
+
+impl FolderMatcher {
+    pub(crate) fn new(folder: &str, roots: &HashMap<String, PathBuf>) -> Self {
+        let folder = folder.trim().replace('\\', "/").to_lowercase();
+        let path_like = folder.contains('/');
+        let trimmed = folder.trim_end_matches('/');
+        Self {
+            prefix: format!("{trimmed}/"),
+            interior: format!("/{trimmed}/"),
+            roots: roots
+                .iter()
+                .map(|(id, root)| {
+                    (
+                        id.clone(),
+                        root.to_string_lossy().replace('\\', "/").to_lowercase(),
+                    )
+                })
+                .collect(),
+            folder,
+            path_like,
+        }
+    }
+
+    pub(crate) fn matches(&self, file_name: &str) -> bool {
+        if self.folder.is_empty() {
+            return true;
+        }
+        let file = file_name.replace('\\', "/").to_lowercase();
+        if !self.path_like {
+            let hit = |path: &str| {
+                path.split('/')
+                    .any(|segment| segment.contains(&self.folder))
+            };
+            if file
+                .split_once('/')
+                .and_then(|(_, rel)| rel.rsplit_once('/'))
+                .is_some_and(|(parent, _)| hit(parent))
+            {
+                return true;
+            }
+            return file_name
+                .split_once('/')
+                .and_then(|(id, _)| self.roots.get(id))
+                .is_some_and(|root| hit(root));
+        }
+        let trimmed = self.folder.trim_end_matches('/');
+        if file == trimmed || file.starts_with(&self.prefix) || file.contains(&self.interior) {
+            return true;
+        }
+        let Some((id, rel)) = file_name.split_once('/') else {
+            return false;
+        };
+        let Some(root) = self.roots.get(id) else {
+            return false;
+        };
+        let source = if rel.starts_with('/') {
+            rel.replace('\\', "/").to_lowercase()
+        } else {
+            format!(
+                "{}/{}",
+                root.trim_end_matches('/'),
+                rel.replace('\\', "/").to_lowercase()
+            )
+        };
+        source == trimmed || source.starts_with(&self.prefix)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn file_matches_folder(
     file_name: &str,
     folder: &str,
-    db_roots: &HashMap<String, PathBuf>,
+    roots: &HashMap<String, PathBuf>,
 ) -> bool {
-    let folder = folder.trim();
-    if folder.is_empty() {
-        return true;
-    }
-    let normalized_file = file_name.replace('\\', "/").to_lowercase();
-    let normalized_folder = folder.replace('\\', "/").to_lowercase();
-    let folder_path = Path::new(folder);
-    let is_path_like = normalized_folder.contains('/')
-        || normalized_folder.contains('\\')
-        || folder_path.is_absolute();
-
-    if !is_path_like {
-        let rel_segments: Vec<&str> = normalized_file.split('/').collect();
-        if rel_segments.len() > 2 {
-            for segment in &rel_segments[1..rel_segments.len() - 1] {
-                if segment.contains(&normalized_folder) {
-                    return true;
-                }
-            }
-        }
-        if let Ok(source_path) = resolve_source_path(db_roots, file_name) {
-            let source_segments: Vec<String> = source_path
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
-                .collect();
-            if source_segments.len() > 1 {
-                for segment in &source_segments[..source_segments.len() - 1] {
-                    if segment.contains(&normalized_folder) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    let folder_prefix = normalized_folder.trim_end_matches('/');
-    if normalized_file == folder_prefix
-        || normalized_file.starts_with(&format!("{folder_prefix}/"))
-        || normalized_file.contains(&format!("/{folder_prefix}/"))
-    {
-        return true;
-    }
-    if let Ok(source_path) = resolve_source_path(db_roots, file_name) {
-        let source_str = source_path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_lowercase();
-        if source_str == folder_prefix || source_str.starts_with(&format!("{folder_prefix}/")) {
-            return true;
-        }
-    }
-    false
+    FolderMatcher::new(folder, roots).matches(file_name)
 }
 
 pub(crate) fn text_edit_enter_pressed(response: &egui::Response) -> bool {
