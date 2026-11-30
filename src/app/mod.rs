@@ -43,7 +43,7 @@ mod thumbnails;
 mod ui;
 mod viewer_assets;
 
-use thumbnails::{PreviewTile, ThumbnailLoader, ThumbnailStyle};
+use thumbnails::{PreviewTile, ThumbnailLoader, ThumbnailPlacement};
 
 // This is the small internal facade used by the feature modules. Keep the
 // exports explicit so a module's cross-cutting dependencies remain visible.
@@ -73,8 +73,8 @@ pub(crate) use model::{
     ClipEntry, ClipIndex, ClipTextEncoder, CropDragMode, DEFAULT_MATCH_THRESHOLD, DatabaseIndices,
     DatabaseLoadMessage, DuplicateDateIndex, FaceComparisonResult, FaceDetail, FaceEntry,
     FaceIndex, FilenameSearchWorkerResult, FlatRefreshResult, GalleryFilterKey,
-    GalleryImageSnapshot, GallerySelection, ImageEditor, ImageViewState, ImageViewer,
-    MetadataJobQueue, MetadataLoadRequest, MetadataLoadResult, OcrEntry, OcrIndex,
+    GalleryImageSnapshot, GalleryIndices, GallerySelection, ImageEditor, ImageViewState,
+    ImageViewer, MetadataJobQueue, MetadataLoadRequest, MetadataLoadResult, OcrEntry, OcrIndex,
     OnDemandEmbedResult, OpenRequest, PendingSearchRequest, SearchMode, SearchResult,
     SearchSnapshot, SemanticDateSortWorkerResult, SemanticResultOrder, SemanticSearchWorkerResult,
     ShutdownCleanup, SidePanelMode, SiftAlignAllResult, SiftInfo, SiftRepairResult, SimilarFile,

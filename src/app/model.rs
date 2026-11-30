@@ -63,10 +63,36 @@ pub(crate) struct SearchSnapshot {
 pub(crate) struct GalleryImageSnapshot {
     pub(crate) images: Vec<PathBuf>,
     pub(crate) current_index: usize,
-    pub(crate) navigation_indices: Option<Arc<[usize]>>,
+    pub(crate) navigation_indices: Option<GalleryIndices>,
     pub(crate) navigation_paths: Option<Arc<Vec<PathBuf>>>,
     pub(crate) navigation_semantic: Option<Arc<[SearchResult]>>,
     pub(crate) navigation_position: usize,
+}
+
+#[derive(Clone)]
+pub(crate) enum GalleryIndices {
+    All(usize),
+    Filtered(Arc<[usize]>),
+}
+
+impl GalleryIndices {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::All(len) => *len,
+            Self::Filtered(indices) => indices.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn at(&self, position: usize) -> usize {
+        match self {
+            Self::All(_) => position,
+            Self::Filtered(indices) => indices[position],
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -526,7 +552,7 @@ pub(crate) struct ImageViewer {
     pub(crate) gallery_scan_generation: u64,
     pub(crate) gallery_filter_cache_key: Option<GalleryFilterKey>,
     pub(crate) gallery_filtered_indices: Arc<[usize]>,
-    pub(crate) gallery_navigation_indices: Option<Arc<[usize]>>,
+    pub(crate) gallery_navigation_indices: Option<GalleryIndices>,
     pub(crate) gallery_navigation_paths: Option<Arc<Vec<PathBuf>>>,
     pub(crate) gallery_navigation_semantic: Option<Arc<[SearchResult]>>,
     pub(crate) gallery_navigation_position: usize,
@@ -561,6 +587,7 @@ pub(crate) struct ImageViewer {
     pub(crate) face_overlay_boxes: HashMap<PathBuf, Vec<[f32; 4]>>,
     pub(crate) image_editor: Option<ImageEditor>,
     pub(crate) db_filename_by_path: HashMap<PathBuf, String>,
+    pub(crate) missing_video_stills: std::cell::RefCell<HashMap<PathBuf, Instant>>,
     pub(crate) video_still_cache: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
     pub(crate) resolution_size_cache: std::cell::RefCell<HashMap<PathBuf, String>>,
     pub(crate) sidebar_info_requests: std::cell::RefCell<Vec<(PathBuf, bool)>>,

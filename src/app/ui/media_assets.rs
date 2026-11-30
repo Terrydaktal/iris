@@ -122,6 +122,14 @@ impl ImageViewer {
                 return cached.clone();
             }
 
+            if self
+                .missing_video_stills
+                .borrow()
+                .get(path)
+                .is_some_and(|until| Instant::now() < *until)
+            {
+                return path.to_path_buf();
+            }
             if let Some(file_name) = self.resolve_db_filename(path) {
                 let db_dir_buf = get_db_dir();
                 let db_dir = db_dir_buf.as_path();
@@ -137,6 +145,13 @@ impl ImageViewer {
                         }
                     }
                 }
+            }
+            let mut misses = self.missing_video_stills.borrow_mut();
+            if misses.len() >= 1024 {
+                misses.retain(|_, until| Instant::now() < *until);
+            }
+            if misses.len() < 1024 {
+                misses.insert(path.to_path_buf(), Instant::now() + Duration::from_secs(10));
             }
         }
         path.to_path_buf()
@@ -200,7 +215,7 @@ impl ImageViewer {
         let tx = self.video_duration_tx.clone();
         let ctx = ctx.clone();
         let diagnostics = self.diagnostics.clone();
-        crate::app::thumbnails::spawn_preview_io(move || {
+        crate::app::thumbnails::spawn_preview_io(&path.clone(), move || {
             let task = diagnostics.task_guard("video_metadata_probe");
             let metadata = if cancelled.load(Ordering::Relaxed) {
                 None
@@ -297,7 +312,7 @@ impl ImageViewer {
         let (tx, rx) = std::sync::mpsc::channel();
         self.sidebar_info_rx = Some(rx);
         let ctx = ctx.clone();
-        super::super::thumbnails::spawn_preview_io(move || {
+        super::super::thumbnails::spawn_preview_io(&path.clone(), move || {
             let text = if is_video {
                 file_size_and_modified(&path)
             } else {
@@ -326,8 +341,7 @@ impl ImageViewer {
             Some(file_name),
             0.0,
             points,
-            ThumbnailStyle::Sidebar,
-            None,
+            ThumbnailPlacement::Sidebar,
             ui.ctx(),
         ) {
             PreviewTile::Ready(texture) => {

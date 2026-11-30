@@ -350,7 +350,7 @@ impl PreviewPriority {
 }
 
 #[cfg(target_os = "linux")]
-fn disk_for_path(path: &Path) -> Option<String> {
+pub(super) fn disk_for_path(path: &Path) -> Option<String> {
     use std::os::unix::ffi::OsStringExt;
     static MOUNTS: std::sync::OnceLock<Vec<(PathBuf, String)>> = std::sync::OnceLock::new();
     let mounts = MOUNTS.get_or_init(|| {
@@ -414,7 +414,7 @@ fn physical_block_device(path: PathBuf, depth: usize) -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn disk_for_path(_: &Path) -> Option<String> {
+pub(super) fn disk_for_path(_: &Path) -> Option<String> {
     None
 }
 

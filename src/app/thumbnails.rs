@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const IMAGE_WORKERS: usize = 4;
 const VIDEO_WORKERS: usize = 1;
+const INDEXED_VIDEO_WORKERS: usize = 1;
 const SCROLL_SETTLE: Duration = Duration::from_millis(100);
 
 fn to_thumbnail(image: image::DynamicImage, size: ThumbnailSize) -> egui::ColorImage {
@@ -32,8 +33,29 @@ fn to_thumbnail(image: image::DynamicImage, size: ThumbnailSize) -> egui::ColorI
     egui::ColorImage::from_rgba_unmultiplied(size, &pixels)
 }
 
-pub(super) fn spawn_preview_io(job: impl FnOnce() + Send + 'static) {
-    // Share a single read lane across thumbnail files, video extraction and metadata probes.
+pub(super) fn spawn_preview_io(path: &Path, job: impl FnOnce() + Send + 'static) {
+    // Keep reads serial on each physical disk, without blocking other devices.
+    type Lane = Arc<rayon::ThreadPool>;
+    static LANES: OnceLock<Mutex<HashMap<String, Lane>>> = OnceLock::new();
+    if let Some(device) = super::media_scan::disk_for_path(path)
+        && let Ok(mut lanes) = LANES.get_or_init(Default::default).lock()
+    {
+        let lane = lanes.get(&device).cloned().or_else(|| {
+            let lane = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .thread_name(|_| "iris-device-io".into())
+                    .build()
+                    .ok()?,
+            );
+            lanes.insert(device, Arc::clone(&lane));
+            Some(lane)
+        });
+        if let Some(lane) = lane {
+            lane.spawn_fifo(job);
+            return;
+        }
+    }
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     spawn_on_pool(&POOL, 1, "iris-preview-io", job);
 }
@@ -58,8 +80,13 @@ fn spawn_on_pool(
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum ThumbnailStyle {
+enum ThumbnailStyle {
     Gallery,
+    Sidebar,
+}
+
+pub(crate) enum ThumbnailPlacement {
+    Gallery { row: usize, bytes: Option<u64> },
     Sidebar,
 }
 
@@ -74,6 +101,7 @@ struct PreviewRequest {
     key: PreviewKey,
     size: ThumbnailSize,
     indexed_video: Option<String>,
+    gallery_row: usize,
     bytes: Option<u64>,
 }
 
@@ -100,6 +128,7 @@ struct ThumbnailQueue {
     active: HashMap<PreviewKey, Arc<AtomicBool>>,
     image_jobs: usize,
     video_jobs: usize,
+    indexed_video_jobs: usize,
 }
 
 impl ThumbnailQueue {
@@ -108,6 +137,7 @@ impl ThumbnailQueue {
         visible: &HashSet<PreviewKey>,
         moving_fast: bool,
         quick_start: &mut bool,
+        direction: GalleryDirection,
     ) -> Vec<ThumbnailJob> {
         for (key, cancelled) in &self.active {
             if !visible.contains(key) {
@@ -115,11 +145,25 @@ impl ThumbnailQueue {
             }
         }
         let mut budget = if moving_fast {
-            1_usize.saturating_sub(self.image_jobs + self.video_jobs)
+            1_usize.saturating_sub(self.image_jobs + self.video_jobs + self.indexed_video_jobs)
         } else {
-            IMAGE_WORKERS + VIDEO_WORKERS
+            IMAGE_WORKERS + VIDEO_WORKERS + INDEXED_VIDEO_WORKERS
         };
-        if budget > 0 && *quick_start && self.image_jobs < IMAGE_WORKERS {
+        // Reverse the rows, not the tiles within a row. Sidebar work stays behind the grid.
+        self.requests.sort_by_key(|request| {
+            (
+                request.key.style != ThumbnailStyle::Gallery,
+                match direction {
+                    GalleryDirection::Up => usize::MAX - request.gallery_row,
+                    GalleryDirection::Down | GalleryDirection::Initial => request.gallery_row,
+                },
+            )
+        });
+        if budget > 0
+            && *quick_start
+            && direction == GalleryDirection::Initial
+            && self.image_jobs < IMAGE_WORKERS
+        {
             if let Some((index, _)) = self
                 .requests
                 .iter()
@@ -143,7 +187,9 @@ impl ThumbnailQueue {
                 continue;
             }
             let is_video = is_video_path(&key.path);
-            let (running, limit) = if is_video {
+            let (running, limit) = if request.indexed_video.is_some() {
+                (&mut self.indexed_video_jobs, INDEXED_VIDEO_WORKERS)
+            } else if is_video {
                 (&mut self.video_jobs, VIDEO_WORKERS)
             } else {
                 (&mut self.image_jobs, IMAGE_WORKERS)
@@ -164,12 +210,16 @@ impl ThumbnailQueue {
         if !jobs.is_empty() {
             *quick_start = false;
         }
-        jobs.sort_by_key(|job| job.is_video);
+        if direction == GalleryDirection::Initial {
+            jobs.sort_by_key(|job| job.is_video);
+        }
         jobs
     }
 
     fn finish(&mut self, job: &ThumbnailJob) -> bool {
-        if job.is_video {
+        if job.request.indexed_video.is_some() {
+            self.indexed_video_jobs -= 1;
+        } else if job.is_video {
             self.video_jobs -= 1;
         } else {
             self.image_jobs -= 1;
@@ -200,28 +250,42 @@ struct ThumbnailResult {
     image: Result<egui::ColorImage, PreviewFailure>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GalleryDirection {
+    #[default]
+    Initial,
+    Up,
+    Down,
+}
+
 #[derive(Default)]
 struct GalleryMotion {
     last_scroll: Option<(f32, f64)>,
     settle_at: f64,
+    direction: GalleryDirection,
 }
 
 impl GalleryMotion {
-    fn observe(&mut self, offset: f32, extent: f32, time: f64) -> bool {
-        let first = self.last_scroll.is_none();
+    fn observe(&mut self, offset: f32, extent: f32, time: f64) {
         let (previous_offset, previous_time) = self
             .last_scroll
             .replace((offset, time))
             .unwrap_or((offset, time));
-        let movement = (previous_offset - offset).abs();
+        let delta = offset - previous_offset;
+        let movement = delta.abs();
+        if movement > 0.01 {
+            self.direction = if delta < 0.0 {
+                GalleryDirection::Up
+            } else {
+                GalleryDirection::Down
+            };
+        }
         let elapsed = (time - previous_time).max(1.0 / 240.0);
         let fast = movement >= (extent * 0.12).clamp(24.0, 72.0)
             || (movement >= 16.0 && f64::from(movement) / elapsed >= 1_800.0);
-        let quick_start = first || (fast && time >= self.settle_at);
         if fast || (movement > 0.5 && time < self.settle_at) {
             self.settle_at = time + SCROLL_SETTLE.as_secs_f64();
         }
-        quick_start
     }
 
     fn settling_for(&self, time: f64) -> Option<Duration> {
@@ -287,10 +351,13 @@ impl ThumbnailLoader {
         db_filename: Option<&str>,
         timestamp: f32,
         points: egui::Vec2,
-        style: ThumbnailStyle,
-        bytes: Option<u64>,
+        placement: ThumbnailPlacement,
         ctx: &egui::Context,
     ) -> PreviewTile {
+        let (style, gallery_row, bytes) = match placement {
+            ThumbnailPlacement::Gallery { row, bytes } => (ThumbnailStyle::Gallery, row, bytes),
+            ThumbnailPlacement::Sidebar => (ThumbnailStyle::Sidebar, 0, None),
+        };
         let moment_ms = if is_video_path(path) {
             (f64::from(timestamp) * 1000.0).round() as u64
         } else {
@@ -331,6 +398,7 @@ impl ThumbnailLoader {
             indexed_video: db_filename
                 .filter(|_| is_video_path(path))
                 .map(str::to_owned),
+            gallery_row,
             bytes,
         });
         old.map_or(PreviewTile::Loading, |(texture, _)| {
@@ -369,7 +437,7 @@ impl ThumbnailLoader {
     }
 
     pub(crate) fn observe_gallery_scroll(&mut self, offset: f32, extent: f32, time: f64) {
-        self.quick_start |= self.motion.observe(offset, extent, time);
+        self.motion.observe(offset, extent, time);
     }
 
     pub(crate) fn reset_gallery_scroll(&mut self) {
@@ -481,100 +549,135 @@ impl ThumbnailLoader {
         if let Some(delay) = settling {
             ctx.request_repaint_after(delay);
         }
-        self.queue
-            .requests
-            .sort_by_key(|r| r.key.style != ThumbnailStyle::Gallery);
-        for job in
-            self.queue
-                .start_visible(&self.visible, settling.is_some(), &mut self.quick_start)
-        {
+        for job in self.queue.start_visible(
+            &self.visible,
+            settling.is_some(),
+            &mut self.quick_start,
+            self.motion.direction,
+        ) {
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             let diagnostics = diagnostics.clone();
             let stills = Arc::clone(&self.stills);
-            spawn_preview_io(move || {
-                if job.cancelled.load(Ordering::Relaxed) {
-                    send_result(&tx, &ctx, job, Err(PreviewFailure::Io));
-                    return;
-                }
-                let size = job.request.size;
-                let path = &job.request.key.path;
-                let task = diagnostics.task_guard(if job.is_video {
-                    "video_thumbnail_read"
-                } else {
-                    "image_thumbnail_read"
-                });
-                let input = if job.is_video {
-                    let still = job.request.indexed_video.as_ref().and_then(|name| {
-                        let key = (name.clone(), job.request.key.moment_ms);
-                        let mut cache = stills.lock().ok()?;
-                        if cache.len() >= 4096 && !cache.contains_key(&key) {
-                            cache.clear();
-                        }
-                        cache
-                            .entry(key)
-                            .or_insert_with(|| {
-                                resolve_media_path(
-                                    &get_db_roots(),
-                                    &get_db_dir(),
-                                    name,
-                                    job.request.key.moment_ms as f32 / 1000.0,
-                                )
-                                .ok()
-                                .filter(|path| !is_video_path(path))
-                            })
-                            .clone()
-                    });
-                    still
-                        .as_deref()
-                        .and_then(|path| read_thumbnail_input(path, size, &job.cancelled).ok())
-                        .map(Ok)
-                        .unwrap_or_else(|| {
-                            load_video_thumbnail(
-                                path,
-                                job.request.key.moment_ms as f64 / 1000.0,
-                                size.width,
-                                size.height,
-                                size.fill,
-                                Some(&job.cancelled),
-                            )
-                            .map(super::thumbnail_image::ThumbnailInput::Decoded)
-                            .map_err(|_| PreviewFailure::Decode)
-                        })
-                } else {
-                    read_thumbnail_input(path, size, &job.cancelled)
-                };
-                task.complete();
-                let input = match input {
-                    Ok(input) => input,
-                    Err(error) => {
-                        send_result(&tx, &ctx, job, Err(error));
+            if let Some(name) = job.request.indexed_video.clone() {
+                let db_dir = get_db_dir();
+                spawn_preview_io(&db_dir.clone(), move || {
+                    if job.cancelled.load(Ordering::Relaxed) {
+                        send_result(&tx, &ctx, job, Err(PreviewFailure::Io));
                         return;
                     }
-                };
-                static DECODERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-                static LARGE_DECODER: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-                let (pool, threads) = if input.is_stream() {
-                    (&LARGE_DECODER, 1)
-                } else {
-                    (&DECODERS, IMAGE_WORKERS)
-                };
-                spawn_on_pool(pool, threads, "iris-preview-decode", move || {
-                    let task = diagnostics.task_guard("thumbnail_decode");
-                    let image = if job.cancelled.load(Ordering::Relaxed) {
-                        Err(PreviewFailure::Io)
+                    let key = (name.clone(), job.request.key.moment_ms);
+                    let cached = stills
+                        .lock()
+                        .ok()
+                        .and_then(|cache| cache.get(&key).cloned());
+                    let still = cached.unwrap_or_else(|| {
+                        let path = resolve_media_path(
+                            &get_db_roots(),
+                            &db_dir,
+                            &name,
+                            job.request.key.moment_ms as f32 / 1000.0,
+                        )
+                        .ok()
+                        .filter(|path| !is_video_path(path));
+                        if let Ok(mut cache) = stills.lock() {
+                            if cache.len() >= 4096 {
+                                cache.clear();
+                            }
+                            cache.insert(key, path.clone());
+                        }
+                        path
+                    });
+                    if let Some(still) = still {
+                        spawn_preview_io(&still.clone(), move || {
+                            match read_thumbnail_input(&still, job.request.size, &job.cancelled) {
+                                Ok(input) => decode_thumbnail(job, Ok(input), tx, ctx, diagnostics),
+                                Err(_) => read_source_thumbnail(job, tx, ctx, diagnostics),
+                            }
+                        });
                     } else {
-                        decode_thumbnail_input(input, size, &job.cancelled)
-                            .map(|image| to_thumbnail(image, size))
-                            .ok_or(PreviewFailure::Decode)
-                    };
-                    task.complete();
-                    send_result(&tx, &ctx, job, image);
+                        read_source_thumbnail(job, tx, ctx, diagnostics);
+                    }
                 });
-            });
+            } else {
+                read_source_thumbnail(job, tx, ctx, diagnostics);
+            }
         }
         missing || settling.is_some()
     }
+}
+
+fn read_source_thumbnail(
+    job: ThumbnailJob,
+    tx: mpsc::Sender<ThumbnailResult>,
+    ctx: egui::Context,
+    diagnostics: DiagnosticState,
+) {
+    spawn_preview_io(&job.request.key.path.clone(), move || {
+        if job.cancelled.load(Ordering::Relaxed) {
+            send_result(&tx, &ctx, job, Err(PreviewFailure::Io));
+            return;
+        }
+        let size = job.request.size;
+        let path = &job.request.key.path;
+        let task = diagnostics.task_guard(if job.is_video {
+            "video_thumbnail_read"
+        } else {
+            "image_thumbnail_read"
+        });
+        let input = if job.is_video {
+            load_video_thumbnail(
+                path,
+                job.request.key.moment_ms as f64 / 1000.0,
+                size.width,
+                size.height,
+                size.fill,
+                Some(&job.cancelled),
+            )
+            .map(super::thumbnail_image::ThumbnailInput::Decoded)
+            .map_err(|_| PreviewFailure::Decode)
+        } else {
+            read_thumbnail_input(path, size, &job.cancelled)
+        };
+        task.complete();
+        decode_thumbnail(job, input, tx, ctx, diagnostics);
+    });
+}
+
+fn decode_thumbnail(
+    job: ThumbnailJob,
+    input: Result<super::thumbnail_image::ThumbnailInput, PreviewFailure>,
+    tx: mpsc::Sender<ThumbnailResult>,
+    ctx: egui::Context,
+    diagnostics: DiagnosticState,
+) {
+    let size = job.request.size;
+    let input = match input {
+        Ok(input) => input,
+        Err(error) => {
+            send_result(&tx, &ctx, job, Err(error));
+            return;
+        }
+    };
+    static DECODERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    static LARGE_DECODER: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let (pool, threads) = if input.is_stream() {
+        (&LARGE_DECODER, 1)
+    } else {
+        (&DECODERS, IMAGE_WORKERS)
+    };
+    spawn_on_pool(pool, threads, "iris-preview-decode", move || {
+        let task = diagnostics.task_guard("thumbnail_decode");
+        let image = if job.cancelled.load(Ordering::Relaxed) {
+            Err(PreviewFailure::Io)
+        } else {
+            decode_thumbnail_input(input, size, &job.cancelled)
+                .map(|image| to_thumbnail(image, size))
+                .ok_or(PreviewFailure::Decode)
+        };
+        task.complete();
+        send_result(&tx, &ctx, job, image);
+    });
 }
 
 fn thumbnail_size(pixels: egui::Vec2, style: ThumbnailStyle) -> ThumbnailSize {
@@ -630,6 +733,7 @@ mod tests {
             key,
             size: thumbnail_size(egui::vec2(130.0, 160.0), ThumbnailStyle::Gallery),
             indexed_video: None,
+            gallery_row: 0,
             bytes,
         }
     }
@@ -643,21 +747,29 @@ mod tests {
             .cloned()
             .map(|key| request(key, None))
             .collect();
-        let jobs = queue.start_visible(&bottom, false, &mut false);
+        let jobs = queue.start_visible(&bottom, false, &mut false, GalleryDirection::Initial);
         assert_eq!(jobs.len(), IMAGE_WORKERS);
 
         let top = key("top.jpg");
         let visible = HashSet::from([top.clone()]);
         queue.requests.push(request(top.clone(), None));
-        assert!(queue.start_visible(&visible, true, &mut true).is_empty());
+        assert!(
+            queue
+                .start_visible(&visible, true, &mut true, GalleryDirection::Initial)
+                .is_empty()
+        );
         assert!(jobs.iter().all(|job| job.cancelled.load(Ordering::Relaxed)));
         assert!(!queue.finish(&jobs[0]));
         queue.requests.push(request(top.clone(), None));
-        let next = queue.start_visible(&visible, false, &mut true);
+        let next = queue.start_visible(&visible, false, &mut true, GalleryDirection::Initial);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].request.key, top);
         assert!(queue.finish(&next[0]));
-        assert!(queue.start_visible(&bottom, false, &mut false).is_empty());
+        assert!(
+            queue
+                .start_visible(&bottom, false, &mut false, GalleryDirection::Initial)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -680,17 +792,91 @@ mod tests {
         let mut quick = true;
         let visible = paths.iter().cloned().collect();
         queue.requests = requests();
-        let first = queue.start_visible(&visible, true, &mut quick);
+        let first = queue.start_visible(&visible, true, &mut quick, GalleryDirection::Initial);
         assert_eq!(first[0].request.key, paths[2]);
         assert!(!quick);
         queue.requests = requests();
-        assert!(queue.start_visible(&visible, true, &mut quick).is_empty());
+        assert!(
+            queue
+                .start_visible(&visible, true, &mut quick, GalleryDirection::Initial)
+                .is_empty()
+        );
         queue.requests = requests();
-        let rest = queue.start_visible(&visible, false, &mut quick);
+        let rest = queue.start_visible(&visible, false, &mut quick, GalleryDirection::Initial);
         assert_eq!(
             rest.iter().map(|job| &job.request.key).collect::<Vec<_>>(),
             vec![&paths[0], &paths[1], &paths[3]]
         );
+    }
+
+    #[test]
+    fn directional_loading_keeps_rows_in_order_even_with_cached_holes() {
+        let sidebar = PreviewKey {
+            style: ThumbnailStyle::Sidebar,
+            ..key("sidebar.jpg")
+        };
+        let top = key("top.jpg");
+        let bottom_left = key("bottom-left.jpg");
+        let bottom_right = key("bottom-right.jpg");
+        let visible = HashSet::from([
+            sidebar.clone(),
+            top.clone(),
+            bottom_left.clone(),
+            bottom_right.clone(),
+        ]);
+        let requests = || {
+            vec![
+                request(sidebar.clone(), None),
+                PreviewRequest {
+                    gallery_row: 10,
+                    ..request(top.clone(), Some(1))
+                },
+                PreviewRequest {
+                    gallery_row: 13,
+                    ..request(bottom_left.clone(), Some(100))
+                },
+                PreviewRequest {
+                    gallery_row: 13,
+                    ..request(bottom_right.clone(), Some(50))
+                },
+            ]
+        };
+        for (direction, expected) in [
+            (
+                GalleryDirection::Up,
+                [&bottom_left, &bottom_right, &top, &sidebar],
+            ),
+            (
+                GalleryDirection::Down,
+                [&top, &bottom_left, &bottom_right, &sidebar],
+            ),
+        ] {
+            let mut queue = ThumbnailQueue {
+                requests: requests(),
+                ..Default::default()
+            };
+            let first = queue.start_visible(&visible, true, &mut true, direction);
+            assert_eq!(&first[0].request.key, expected[0]);
+            queue.requests = requests();
+            let rest = queue.start_visible(&visible, false, &mut false, direction);
+            assert_eq!(
+                rest.iter().map(|job| &job.request.key).collect::<Vec<_>>(),
+                expected[1..]
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_direction_tracks_reversals_and_persists_when_stopped() {
+        let mut motion = GalleryMotion::default();
+        motion.observe(300.0, 700.0, 1.0);
+        assert_eq!(motion.direction, GalleryDirection::Initial);
+        motion.observe(400.0, 700.0, 1.01);
+        assert_eq!(motion.direction, GalleryDirection::Down);
+        motion.observe(399.75, 700.0, 1.02);
+        assert_eq!(motion.direction, GalleryDirection::Up);
+        motion.observe(399.75, 700.0, 2.0);
+        assert_eq!(motion.direction, GalleryDirection::Up);
     }
 
     #[test]
@@ -706,7 +892,7 @@ mod tests {
             request(alternate, None),
             request(image.clone(), None),
         ];
-        let jobs = queue.start_visible(&visible, false, &mut false);
+        let jobs = queue.start_visible(&visible, false, &mut false, GalleryDirection::Initial);
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].request.key, image);
         assert_eq!(jobs[1].request.key, video);
@@ -720,14 +906,14 @@ mod tests {
         loader.queue.requests.push(request(image.clone(), None));
         let old = loader
             .queue
-            .start_visible(&visible, false, &mut false)
+            .start_visible(&visible, false, &mut false, GalleryDirection::Initial)
             .pop()
             .unwrap();
         loader.invalidate(&image.path);
         loader.queue.requests.push(request(image, None));
         let new = loader
             .queue
-            .start_visible(&visible, false, &mut false)
+            .start_visible(&visible, false, &mut false, GalleryDirection::Initial)
             .pop()
             .unwrap();
         assert!(!loader.queue.finish(&old));
@@ -737,11 +923,11 @@ mod tests {
     #[test]
     fn fast_scroll_has_a_bounded_settle_time_and_sizes_follow_display_pixels() {
         let mut motion = GalleryMotion::default();
-        assert!(motion.observe(0.0, 700.0, 1.0));
-        assert!(!motion.observe(16.0, 700.0, 1.01));
+        motion.observe(0.0, 700.0, 1.0);
+        motion.observe(16.0, 700.0, 1.01);
         assert!(motion.settling_for(1.01).is_none());
-        assert!(motion.observe(1_000.0, 700.0, 1.02));
-        assert!(!motion.observe(1_030.0, 700.0, 1.10));
+        motion.observe(1_000.0, 700.0, 1.02);
+        motion.observe(1_030.0, 700.0, 1.10);
         assert!(motion.settling_for(1.15).is_some());
         assert!(motion.settling_for(1.21).is_none());
         let size = |w, h| thumbnail_size(egui::vec2(w, h), ThumbnailStyle::Gallery);

@@ -30,7 +30,7 @@ fn show_gallery_rows(
     thumbnail_scale: f32,
     num_items: usize,
     scroll_source: egui::scroll_area::ScrollSource,
-    mut show_tile: impl FnMut(&mut egui::Ui, usize, egui::Rect),
+    mut show_tile: impl FnMut(&mut egui::Ui, usize, usize, egui::Rect),
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     let scroll = ui.spacing().scroll;
     let scrollbar_width = scroll
@@ -64,7 +64,7 @@ fn show_gallery_rows(
                         egui::pos2(row_rect.min.x + col_idx as f32 * col_width, row_rect.min.y),
                         egui::vec2(tile_width, tile_height),
                     );
-                    show_tile(ui, item_idx, rect);
+                    show_tile(ui, row_idx, item_idx, rect);
                 }
             }
         })
@@ -102,7 +102,7 @@ impl ImageViewer {
         item: GalleryItem,
         position: usize,
         semantic: bool,
-        indices: Arc<[usize]>,
+        indices: GalleryIndices,
     ) {
         if let Some(name) = item.db_filename {
             self.db_filename_by_path.insert(item.path.clone(), name);
@@ -115,7 +115,13 @@ impl ImageViewer {
         self.gallery_navigation_semantic = semantic.then(|| Arc::clone(&self.semantic_results));
     }
 
-    fn cached_gallery_indices(&mut self) -> Arc<[usize]> {
+    fn cached_gallery_indices(&mut self) -> GalleryIndices {
+        if !self.semantic_video_only
+            && (self.semantic_mode != SearchMode::Filename
+                || self.filename_search_results.is_none())
+        {
+            return GalleryIndices::All(self.recursive_images.len());
+        }
         let key = GalleryFilterKey {
             scan_generation: self.gallery_scan_generation,
             grid_loading: self.grid_loading,
@@ -127,29 +133,23 @@ impl ImageViewer {
             video_only: self.semantic_video_only,
         };
         if self.gallery_filter_cache_key.as_ref() != Some(&key) {
-            let candidates = if self.semantic_mode == SearchMode::Filename {
-                self.filename_search_results
-                    .clone()
-                    .unwrap_or_else(|| (0..self.recursive_images.len()).collect())
-            } else {
-                (0..self.recursive_images.len()).collect()
-            };
-            let filtered = if self.semantic_video_only {
-                if self.filename_search_results.is_some() {
-                    candidates
-                        .into_iter()
-                        .filter(|index| self.recursive_video_indices.binary_search(index).is_ok())
-                        .collect()
-                } else {
-                    self.recursive_video_indices.clone()
-                }
-            } else {
-                candidates
+            let matches = (self.semantic_mode == SearchMode::Filename)
+                .then_some(self.filename_search_results.as_deref())
+                .flatten();
+            let filtered = match (matches, self.semantic_video_only) {
+                (Some(matches), true) => matches
+                    .iter()
+                    .copied()
+                    .filter(|index| self.recursive_video_indices.binary_search(index).is_ok())
+                    .collect(),
+                (Some(matches), false) => matches.to_vec(),
+                (None, true) => self.recursive_video_indices.clone(),
+                (None, false) => unreachable!("unfiltered galleries use a range"),
             };
             self.gallery_filtered_indices = Arc::from(filtered);
             self.gallery_filter_cache_key = Some(key);
         }
-        self.gallery_filtered_indices.clone()
+        GalleryIndices::Filtered(self.gallery_filtered_indices.clone())
     }
 
     pub(crate) fn refresh_gallery_navigation(&mut self) {
@@ -158,9 +158,8 @@ impl ImageViewer {
         }
         let indices = self.cached_gallery_indices();
         let current = self.images.get(self.current_index);
-        if let Some(position) = indices
-            .iter()
-            .position(|&index| Some(&self.recursive_images[index]) == current)
+        if let Some(position) = (0..indices.len())
+            .find(|&position| Some(&self.recursive_images[indices.at(position)]) == current)
         {
             self.gallery_navigation_indices = Some(indices);
             self.gallery_navigation_paths = Some(Arc::clone(&self.recursive_images));
@@ -460,7 +459,7 @@ impl ImageViewer {
 
             // Cache indices between scan batches; only visible tiles request thumbnails.
             let filtered_images = if search_pending || is_active_semantic_search {
-                Arc::from([])
+                GalleryIndices::All(0)
             } else {
                 self.cached_gallery_indices()
             };
@@ -512,9 +511,9 @@ impl ImageViewer {
                 // Cache only result indices. The visible rows below materialize their small
                 // GalleryItem values on demand instead of cloning every result each repaint.
                 let semantic_gallery_indices = if is_active_semantic_search {
-                    self.cached_semantic_gallery_indices()
+                    GalleryIndices::Filtered(self.cached_semantic_gallery_indices())
                 } else {
-                    Arc::from(Vec::<usize>::new())
+                    GalleryIndices::All(0)
                 };
 
                 let num_items = if is_active_semantic_search {
@@ -572,7 +571,7 @@ impl ImageViewer {
                         self.gallery_thumbnail_scale,
                         num_items,
                         gallery_scroll_source,
-                        |ui, item_idx, rect| {
+                        |ui, row_idx, item_idx, rect| {
                                     if !ui.is_rect_visible(rect) {
                                         return;
                                     }
@@ -582,7 +581,7 @@ impl ImageViewer {
                                     let temp_item;
                                     let item = if is_active_semantic_search {
                                         let result = &self.semantic_results
-                                            [semantic_gallery_indices[item_idx]];
+                                            [semantic_gallery_indices.at(item_idx)];
                                         let path = result
                                             .media_path
                                             .as_ref()
@@ -619,7 +618,7 @@ impl ImageViewer {
                                         };
                                         &temp_item
                                     } else {
-                                        let global_idx = filtered_images[item_idx];
+                                        let global_idx = filtered_images.at(item_idx);
                                         let p = &self.recursive_images[global_idx];
                                         let is_vid = is_video_path(p);
                                         let db_name = self.gallery_db_filename(p);
@@ -741,7 +740,8 @@ impl ImageViewer {
                                                 .as_ref()?.media_info.get(key)).map(|info| info.bytes);
                                             match self.thumbnail_loader.tile(
                                                 path, item.db_filename.as_deref(), item.timestamp_sec,
-                                                egui::vec2(tile_width, tile_height), ThumbnailStyle::Gallery, bytes, ctx,
+                                                egui::vec2(tile_width, tile_height),
+                                                ThumbnailPlacement::Gallery { row: row_idx, bytes }, ctx,
                                             ) {
                                                 PreviewTile::Ready(texture) => {
                                                     ui.painter().image(texture.id(), rect,
@@ -925,9 +925,9 @@ impl ImageViewer {
                     );
 
                     let navigation_indices = if is_active_semantic_search {
-                        &semantic_gallery_indices
+                        semantic_gallery_indices.clone()
                     } else {
-                        &filtered_images
+                        filtered_images.clone()
                     };
                     if let Some((position, item)) = double_clicked_item {
                         if item.is_video {
@@ -1026,7 +1026,7 @@ mod tests {
                                             scale,
                                             170_226,
                                             egui::scroll_area::ScrollSource::ALL,
-                                            |_, index, rect| tiles.push((index, rect)),
+                                            |_, _, index, rect| tiles.push((index, rect)),
                                         );
                                         assert!(!tiles.is_empty());
                                         assert!(tiles.len() < 1000, "grid must stay virtualized");

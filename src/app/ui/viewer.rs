@@ -974,7 +974,7 @@ impl ImageViewer {
             if !indices.is_empty() {
                 self.gallery_navigation_position =
                     (self.gallery_navigation_position + 1) % indices.len();
-                self.activate_gallery_navigation_item(indices[self.gallery_navigation_position]);
+                self.activate_gallery_navigation_item(indices.at(self.gallery_navigation_position));
             }
             return;
         }
@@ -997,7 +997,7 @@ impl ImageViewer {
                 } else {
                     self.gallery_navigation_position - 1
                 };
-                self.activate_gallery_navigation_item(indices[self.gallery_navigation_position]);
+                self.activate_gallery_navigation_item(indices.at(self.gallery_navigation_position));
             }
             return;
         }

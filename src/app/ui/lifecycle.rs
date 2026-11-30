@@ -213,6 +213,7 @@ impl ImageViewer {
             image_editor: None,
 
             db_filename_by_path: HashMap::new(),
+            missing_video_stills: Default::default(),
             video_still_cache: std::cell::RefCell::new(HashMap::new()),
             resolution_size_cache: std::cell::RefCell::new(HashMap::new()),
             sidebar_info_requests: std::cell::RefCell::default(),
@@ -427,6 +428,8 @@ impl ImageViewer {
                     indices.basename_to_db_filename = Arc::new(basename_to_db_filename);
                 }
                 self.db_supplemental_loaded = true;
+                self.missing_video_stills.get_mut().clear();
+                self.video_still_cache.get_mut().clear();
                 self.thumbnail_loader.refresh_index();
                 self.db_supplemental_loading = false;
                 if self.semantic_status.starts_with("CLIP ready.") {
