@@ -47,14 +47,15 @@ def match_sift_images(
     img_b: np.ndarray,
     *,
     return_homography: bool = False,
+    reference_features=None,
 ) -> tuple[dict, np.ndarray | None]:
     if not hasattr(cv2, "SIFT_create"):
         raise RuntimeError("OpenCV SIFT is unavailable in this environment")
 
-    gray_a = cv2.cvtColor(img_a, cv2.COLOR_BGR2GRAY)
+    gray_a = cv2.cvtColor(img_a, cv2.COLOR_BGR2GRAY) if reference_features is None else None
     gray_b = cv2.cvtColor(img_b, cv2.COLOR_BGR2GRAY)
     sift = cv2.SIFT_create(nfeatures=8000)
-    kp_a, des_a = sift.detectAndCompute(gray_a, None)
+    kp_a, des_a = reference_features if reference_features is not None else sift.detectAndCompute(gray_a, None)
     kp_b, des_b = sift.detectAndCompute(gray_b, None)
 
     keypoints_a = int(len(kp_a) if kp_a is not None else 0)
@@ -241,6 +242,9 @@ def run_sift(path_a: Path, path_b: Path) -> dict:
 
 def align_images(reference: Path, candidates: list[Path], output_dir: Path) -> dict:
     reference_img = load_color_resized(reference)
+    reference_features = cv2.SIFT_create(nfeatures=8000).detectAndCompute(
+        cv2.cvtColor(reference_img, cv2.COLOR_BGR2GRAY), None
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     height, width = reference_img.shape[:2]
     results = []
@@ -253,6 +257,7 @@ def align_images(reference: Path, candidates: list[Path], output_dir: Path) -> d
                 reference_img,
                 candidate_img,
                 return_homography=True,
+                reference_features=reference_features,
             )
             item.update(metrics)
         except Exception as exc:  # noqa: BLE001
