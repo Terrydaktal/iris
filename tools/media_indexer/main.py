@@ -249,6 +249,7 @@ class AppConfig:
     ocr_text_model: str
     ann_text_batch_size: int
     ocr_text_device: str
+    skip_ocr_ann: bool
     paddle_det_model: str
     paddle_device: str
     paddle_python: Path
@@ -1166,6 +1167,7 @@ def parse_args() -> AppConfig:
         help="Run requested repair steps and exit without face/CLIP/OCR processing.",
     )
     parser.add_argument('--clip-batch-files', action='store_true', help='Combine single-frame photos in a CLIP batch (uses more GPU memory).')
+    parser.add_argument('--skip-ocr-ann', action='store_true', help='Skip OCR vector updates; Iris searches the extracted text directly.')
     args = parser.parse_args()
     input_dir = args.input_dir.resolve()
     paddle_python = Path(args.paddle_python).expanduser()
@@ -1193,6 +1195,7 @@ def parse_args() -> AppConfig:
         ocr_text_model=args.ocr_text_model,
         ann_text_batch_size=args.ann_text_batch_size,
         ocr_text_device=args.ocr_text_device,
+        skip_ocr_ann=args.skip_ocr_ann,
         paddle_det_model=args.paddle_det_model,
         paddle_device=args.paddle_device,
         paddle_python=paddle_python,
@@ -5702,12 +5705,12 @@ def has_searchable_ocr_text(records: dict[str, dict[str, Any]]) -> bool:
     return False
 
 
-def missing_ann_tables(db, base_table_name: str, records: dict[str, dict[str, Any]]) -> set[str]:
+def missing_ann_tables(db, base_table_name: str, records: dict[str, dict[str, Any]], include_ocr: bool = True) -> set[str]:
     required = {
         ann_table_name(base_table_name, "face"),
         ann_table_name(base_table_name, "clip"),
     }
-    if has_searchable_ocr_text(records):
+    if include_ocr and has_searchable_ocr_text(records):
         required.add(ann_table_name(base_table_name, "ocr"))
     existing = db_table_names(db)
     return required - existing
@@ -5768,13 +5771,13 @@ def main() -> None:
         )
         db = lancedb.connect(str(cfg.db_dir))
         all_file_names = set(records.keys())
-        missing_tables = missing_ann_tables(db, cfg.table_name, records)
+        missing_tables = missing_ann_tables(db, cfg.table_name, records, not cfg.skip_ocr_ann)
         face_table_name = ann_table_name(cfg.table_name, "face")
         clip_table_name = ann_table_name(cfg.table_name, "clip")
         ocr_table_name = ann_table_name(cfg.table_name, "ocr")
         force_clip_sync = should_rerun_stage(cfg, "4b")
         force_face_sync = should_rerun_stage(cfg, "6b")
-        force_ocr_sync = should_rerun_stage(cfg, "8b")
+        force_ocr_sync = not cfg.skip_ocr_ann and should_rerun_stage(cfg, "8b")
         if missing_tables:
             if face_table_name in missing_tables:
                 sync_face_ann_table(db, cfg.table_name, records, all_file_names)
@@ -5872,12 +5875,14 @@ def main() -> None:
     easyocr_changed = run_easyocr_stage(cfg, table, records, media_items)
     changed_file_names |= easyocr_changed
     ocr_table_name = ann_table_name(cfg.table_name, "ocr")
-    ocr_sync_files = (
+    ocr_sync_files = set() if cfg.skip_ocr_ann else (
         set(records.keys())
         if should_rerun_stage(cfg, "8b") or ocr_table_name not in db_table_names(db)
         else (paddle_changed | easyocr_changed)
     )
-    if ocr_sync_files:
+    if cfg.skip_ocr_ann:
+        report_stage_skipped('Stages 8b/8c OCR ANN', '--skip-ocr-ann was requested')
+    elif ocr_sync_files:
         sync_ocr_ann_table(db, cfg, cfg.table_name, records, ocr_sync_files)
     else:
         report_stage_complete("Stage 8b/8 OCR ANN row build/delete", 0, "files")
