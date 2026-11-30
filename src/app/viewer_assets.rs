@@ -78,6 +78,20 @@ pub(crate) struct ViewerPreview {
 }
 
 impl ViewerPreview {
+    pub(crate) fn open(path: &Path, target_pixels: u32) -> Result<Self, image::ImageError> {
+        #[cfg(target_os = "linux")]
+        if let Some((image, source_size)) =
+            super::thumbnail_image::scaled_viewer_jpeg(path, target_pixels)
+        {
+            return Ok(Self {
+                image: viewer_color_image(image),
+                source_size,
+            });
+        }
+        let _ = target_pixels;
+        image::open(path).map(Self::from_image)
+    }
+
     pub(crate) fn from_image(image: DynamicImage) -> Self {
         Self {
             source_size: [image.width(), image.height()],
@@ -105,7 +119,11 @@ pub(crate) fn downsample_for_viewer(image: DynamicImage) -> DynamicImage {
 
 pub(crate) fn viewer_color_image(image: DynamicImage) -> egui::ColorImage {
     let image = downsample_for_viewer(image);
-    viewer_color_image_ref(&image)
+    let rgba = image.into_rgba8();
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )
 }
 
 pub(crate) fn viewer_color_image_ref(image: &DynamicImage) -> egui::ColorImage {

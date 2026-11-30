@@ -284,6 +284,7 @@ impl eframe::App for ImageViewer {
 
         self.poll_db_load();
         self.poll_face_index_load();
+        self.poll_image_editor(ctx);
         self.poll_sift_alignment();
         self.poll_sift_align_all();
         self.poll_sift_repair(ctx);

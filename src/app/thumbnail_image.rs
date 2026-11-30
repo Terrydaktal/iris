@@ -121,6 +121,35 @@ pub(super) fn read_thumbnail_input(
     Err(PreviewFailure::Io)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn scaled_viewer_jpeg(path: &Path, pixels: u32) -> Option<(DynamicImage, [u32; 2])> {
+    if ImageFormat::from_path(path).ok()? != ImageFormat::Jpeg {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_BUFFERED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BUFFERED_FILE_BYTES {
+        return None;
+    }
+    turbojpeg::decode_scaled_with_dimensions(
+        &bytes,
+        ThumbnailSize {
+            width: pixels,
+            height: pixels,
+            fill: false,
+        },
+    )
+    .or_else(|| {
+        let image = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).ok()?;
+        let source = [image.width(), image.height()];
+        Some((image, source))
+    })
+}
+
 pub(super) fn decode_thumbnail_input(
     input: ThumbnailInput,
     size: ThumbnailSize,
@@ -274,6 +303,13 @@ mod turbojpeg {
     }
 
     pub(super) fn decode_scaled(bytes: &[u8], size: ThumbnailSize) -> Option<DynamicImage> {
+        decode_scaled_with_dimensions(bytes, size).map(|(image, _)| image)
+    }
+
+    pub(super) fn decode_scaled_with_dimensions(
+        bytes: &[u8],
+        size: ThumbnailSize,
+    ) -> Option<(DynamicImage, [u32; 2])> {
         const TJPF_RGB: c_int = 0;
         const TJFLAG_STOPONWARNING: c_int = 8192;
         static TURBO: OnceLock<Option<TurboJpeg>> = OnceLock::new();
@@ -334,7 +370,10 @@ mod turbojpeg {
         if status != 0 {
             return None;
         }
-        RgbImage::from_raw(w, h, pixels).map(DynamicImage::ImageRgb8)
+        Some((
+            DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, pixels)?),
+            [source.0, source.1],
+        ))
     }
 
     #[cfg(test)]

@@ -232,6 +232,7 @@ impl ImageViewer {
             face_compare_rx: None,
             face_overlay_boxes: HashMap::new(),
             image_editor: None,
+            editor_loading: None,
 
             db_filename_by_path: HashMap::new(),
             missing_video_stills: Default::default(),

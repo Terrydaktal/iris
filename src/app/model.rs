@@ -476,6 +476,13 @@ pub(crate) struct ImageEditor {
     pub(crate) status: String,
 }
 
+pub(crate) struct EditorSource {
+    pub(crate) path: PathBuf,
+    pub(crate) source: PathBuf,
+    pub(crate) rotation: f32,
+    pub(crate) image: image::DynamicImage,
+    pub(crate) preview: egui::ColorImage,
+}
 pub(crate) struct ImageViewer {
     pub(crate) diagnostics: DiagnosticState,
     pub(crate) shutdown_cleanup: ShutdownCleanup,
@@ -599,6 +606,7 @@ pub(crate) struct ImageViewer {
     pub(crate) face_compare_rx: Option<Receiver<Result<FaceComparisonResult, String>>>,
     pub(crate) face_overlay_boxes: HashMap<PathBuf, Vec<[f32; 4]>>,
     pub(crate) image_editor: Option<ImageEditor>,
+    pub(crate) editor_loading: Option<Receiver<Result<EditorSource, String>>>,
     pub(crate) db_filename_by_path: HashMap<PathBuf, String>,
     pub(crate) missing_video_stills: std::cell::RefCell<HashMap<PathBuf, Instant>>,
     pub(crate) video_still_cache: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,

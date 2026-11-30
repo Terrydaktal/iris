@@ -143,17 +143,6 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn editor_texture(
-        ctx: &egui::Context,
-        image: &image::DynamicImage,
-    ) -> egui::TextureHandle {
-        ctx.load_texture(
-            "image_editor_preview",
-            viewer_color_image_ref(image),
-            egui::TextureOptions::LINEAR,
-        )
-    }
-
     pub(crate) fn trim_viewer_texture_cache(&mut self) {
         let retained_images = if self.is_comparison_mode() {
             self.images.clone()
@@ -228,10 +217,11 @@ impl ImageViewer {
             let tx = self.viewer_texture_tx.clone();
             let ctx = ctx.clone();
             let diagnostics = self.diagnostics.clone();
+            let viewport_pixels =
+                (ctx.viewport_rect().size().max_elem() * ctx.pixels_per_point()).ceil() as u32;
             rayon::spawn(move || {
                 let task = diagnostics.task_guard("viewer_texture_decode");
-                let result = image::open(&path)
-                    .map(ViewerPreview::from_image)
+                let result = ViewerPreview::open(&path, viewport_pixels.clamp(1200, 4096))
                     .map_err(|err| format!("{}: {err}", path.display()));
                 let _ = tx.send((path, revision, result));
                 ctx.request_repaint();
@@ -242,25 +232,62 @@ impl ImageViewer {
     }
 
     pub(crate) fn start_image_editor(&mut self, path: &Path, ctx: &egui::Context) {
-        // Prefer the database-resolved path, but keep working when the item already
-        // contains a valid filesystem path and the collection mapping is stale.
-        let resolved_path = self.resolve_actual_path(path);
-        let source_path = if resolved_path.is_file() {
-            resolved_path
-        } else if path.is_file() {
-            path.to_path_buf()
-        } else {
-            resolved_path
-        };
-        let viewer_rotation = if self.viewer_rotation_path.as_deref() == Some(path) {
+        let resolved = self.resolve_actual_path(path);
+        let path = path.to_path_buf();
+        let viewer_rotation = if self.viewer_rotation_path.as_ref() == Some(&path) {
             self.viewer_rotation_degrees
         } else {
             0.0
         };
-        match image::open(&source_path) {
-            Ok(image) => {
+        let ctx = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.editor_loading = Some(rx);
+        self.semantic_status = "Loading image for editing...".into();
+        std::thread::spawn(move || {
+            let source = if resolved.is_file() {
+                resolved
+            } else {
+                path.clone()
+            };
+            let result = image::open(&source)
+                .map(|image| {
+                    let preview = viewer_color_image_ref(&image);
+                    crate::app::model::EditorSource {
+                        path,
+                        source,
+                        rotation: viewer_rotation,
+                        image,
+                        preview,
+                    }
+                })
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn poll_image_editor(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.editor_loading.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(source)) => {
+                if !self.show_grid && self.images.get(self.current_index) != Some(&source.path) {
+                    return;
+                }
+                let crate::app::model::EditorSource {
+                    source: source_path,
+                    rotation: viewer_rotation,
+                    image,
+                    preview,
+                    ..
+                } = source;
                 self.image_editor = Some(ImageEditor {
-                    texture: Self::editor_texture(ctx, &image),
+                    texture: ctx.load_texture(
+                        "image_editor_preview",
+                        preview,
+                        egui::TextureOptions::LINEAR,
+                    ),
                     source_path,
                     image,
                     rotation_degrees: viewer_rotation,
@@ -273,11 +300,14 @@ impl ImageViewer {
                     status: String::new(),
                 });
             }
-            Err(err) => {
-                self.semantic_status = format!("Unable to open image for editing: {err}");
+            Ok(Err(error)) => {
+                self.semantic_status = format!("Unable to open image for editing: {error}")
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.editor_loading = Some(rx),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.semantic_status = "Image editor loader disconnected.".into();
             }
         }
-        ctx.request_repaint();
     }
 
     pub(crate) fn normalized_rotation_degrees(degrees: f32) -> f32 {

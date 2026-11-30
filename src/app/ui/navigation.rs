@@ -163,6 +163,7 @@ impl ImageViewer {
         }
 
         self.image_editor = None;
+        self.editor_loading = None;
         self.clear_comparison_alignment();
         self.gallery_navigation_indices = None;
         self.gallery_navigation_paths = None;
@@ -298,6 +299,7 @@ impl ImageViewer {
         };
 
         self.image_editor = None;
+        self.editor_loading = None;
         self.compare_target = None;
         self.sift_pair_overlay = None;
         self.selected_grid_items.clear();
