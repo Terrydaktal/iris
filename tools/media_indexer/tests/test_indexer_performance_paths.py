@@ -10,6 +10,22 @@ import pyarrow as pa
 
 
 class IndexerPerformancePathTests(unittest.TestCase):
+    def test_grouped_hash_tree_matches_brute_force(self):
+        rng = random.Random(127)
+        data = [(f"{i:03}", rng.randrange(64)) for i in range(300)]
+        tree = indexer.HammingBkTree()
+        for name, value in reversed(data):
+            tree.add(value, name)
+        for query in range(64):
+            for radius in (0, 1, 3):
+                expected = sorted(
+                    [(name, (value ^ query).bit_count()) for name, value in data
+                     if (value ^ query).bit_count() <= radius],
+                    key=lambda item: (item[1], item[0]),
+                )
+                self.assertEqual(tree.find_all(query, radius), expected)
+                self.assertEqual(tree.find_best(query, radius), next(iter(expected), None))
+
     def test_streamed_vectors_survive_stage_checks_ann_and_upsert(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = lancedb.connect(tmp)
@@ -36,6 +52,18 @@ class IndexerPerformancePathTests(unittest.TestCase):
             self.assertEqual(actual["source_size"], 123)
             self.assertEqual(actual["clip_groups"], row["clip_groups"])
             self.assertEqual(actual["face_groups"], row["face_groups"])
+
+    def test_discovery_preserves_symlink_file_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.jpg").write_bytes(b"test")
+            (root / "link.jpg").symlink_to(root / "a.jpg")
+            (root / "broken.jpg").symlink_to(root / "missing.jpg")
+            (root / "b.txt").write_bytes(b"skip")
+            stats = indexer.discover_media_files(root)
+            self.assertEqual(set(stats), {root / "a.jpg", root / "link.jpg"})
+            self.assertEqual(stats[root / "link.jpg"].st_size, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

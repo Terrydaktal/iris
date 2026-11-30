@@ -10,6 +10,7 @@ import os
 import re
 import select
 import site
+import stat as stat_mode
 import subprocess
 import sys
 import threading
@@ -18,6 +19,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TypeVar
 
@@ -706,11 +708,12 @@ def cross_media_input_fingerprint(
 
 
 class HammingBkNode:
-    __slots__ = ("value", "file_name", "children")
+    __slots__ = ("value", "file_name", "equal_files", "children")
 
     def __init__(self, value: int, file_name: str) -> None:
         self.value = value
         self.file_name = file_name
+        self.equal_files: list[str] = []
         self.children: dict[int, HammingBkNode] = {}
 
 
@@ -725,6 +728,11 @@ class HammingBkTree:
         node = self.root
         while True:
             dist = hamming_distance_u64(value, node.value)
+            if dist == 0:
+                if file_name < node.file_name:
+                    file_name, node.file_name = node.file_name, file_name
+                node.equal_files.append(file_name)
+                return
             child = node.children.get(dist)
             if child is None:
                 node.children[dist] = HammingBkNode(value, file_name)
@@ -761,6 +769,7 @@ class HammingBkTree:
             dist = hamming_distance_u64(value, node.value)
             if dist <= max_distance:
                 results.append((node.file_name, dist))
+                results.extend((file_name, dist) for file_name in node.equal_files)
             low = max(0, dist - max_distance)
             high = dist + max_distance
             for edge_dist, child in node.children.items():
@@ -1257,17 +1266,20 @@ def _ort_providers() -> list[str]:
     return list(ort.get_available_providers())
 
 
-def discover_media_files(root: Path) -> list[Path]:
-    files: list[Path] = []
+def discover_media_files(root: Path) -> dict[Path, os.stat_result]:
+    files: dict[Path, os.stat_result] = {}
     scanned = 0
     for path in progress(root.rglob("*"), desc="Stage 0a/8 Startup scan media files", unit="path"):
         scanned += 1
-        if not path.is_file():
-            continue
         suffix = path.suffix.lower()
-        if suffix in IMAGE_EXTS or suffix in VIDEO_EXTS:
-            files.append(path)
-    files.sort()
+        if suffix not in IMAGE_EXTS and suffix not in VIDEO_EXTS:
+            continue
+        try:
+            stat = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat_mode.S_ISREG(stat.st_mode):
+            files[path] = stat
     print_info(
         f"{format_stage_label('Stage 0a/8 Startup scan media files')}: "
         f"discovered {len(files)} supported media files from {scanned} paths"
@@ -1290,6 +1302,7 @@ def is_video(path: Path) -> bool:
     return path.suffix.lower() in VIDEO_EXTS
 
 
+@lru_cache(maxsize=524288)
 def relative_file_name(root: Path, path: Path) -> str:
     return path.resolve().relative_to(root).as_posix()
 
@@ -1308,7 +1321,7 @@ def migrate_legacy_records_for_scan(
     rename_pairs: list[tuple[str, str]] = []
     for path in progress(media_paths, desc="Stage 0g/8 Startup check legacy DB keys", unit="file"):
         legacy_key = relative_file_name(cfg.input_dir, path)
-        new_key = scoped_file_name(cfg, path)
+        new_key = f"{cfg.collection_id}/{legacy_key}"
         if new_key in records:
             continue
         if legacy_key in records:
@@ -2022,11 +2035,12 @@ def cache_image_metadata(
     records: dict[str, dict[str, Any]],
     image_items: list[MediaItem],
     force: bool = False,
+    scan_stats: dict[Path, os.stat_result] | None = None,
 ) -> set[str]:
     pending: list[tuple[MediaItem, os.stat_result]] = []
     for item in progress(image_items, desc="Stage 3a/8 check cached image metadata", unit="image"):
         try:
-            stat = item.source_path.stat()
+            stat = (scan_stats or {}).get(item.source_path) or item.source_path.stat()
         except OSError:
             continue
         record = records.get(item.file_name)
@@ -2047,6 +2061,10 @@ def cache_image_metadata(
     changed: set[str] = set()
     upsert_batch: list[dict[str, Any]] = []
     for item, stat in progress(pending, desc="Stage 3a/8 cache image metadata", unit="image"):
+        try:
+            stat = item.source_path.stat()
+        except OSError:
+            continue
         width, height = safe_image_dimensions(item.source_path)
         record = records.get(
             item.file_name,
@@ -2285,6 +2303,7 @@ def run_phash_gate_stage(
     media_items: list[MediaItem],
     video_paths: list[Path],
     extracted_video_frame_map: dict[Path, list[FrameRef]],
+    scan_stats: dict[Path, os.stat_result] | None = None,
 ) -> set[str]:
     image_items = [item for item in media_items if not item.is_video]
     metadata_changed = cache_image_metadata(
@@ -2292,6 +2311,7 @@ def run_phash_gate_stage(
         records,
         image_items,
         force=should_rerun_stage(cfg, "3a"),
+        scan_stats=scan_stats,
     )
     image_items.sort(key=lambda item: cached_image_master_sort_key(item, records))
     if not image_items:
@@ -4449,24 +4469,6 @@ def run_cross_media_match_stage(
             append_stage_upsert(table, records, upsert_batch, record)
             changed.add(file_name)
 
-    current_video_hash_groups = {
-        scoped_file_name(cfg, video_path): normalize_video_frame_phashes(
-            records.get(scoped_file_name(cfg, video_path), {}).get("video_frame_phashes")
-        )
-        or []
-        for video_path in video_paths
-    }
-
-    image_tree = HammingBkTree()
-    for file_name, record in records.items():
-        if bool(record.get("is_video")):
-            continue
-        phash_hex = normalize_phash_hex(record.get("phash_hex"))
-        if phash_hex is None:
-            continue
-        image_tree.add(int(phash_hex, 16), file_name)
-
-    video_tree, video_refs_by_key = build_video_frame_hash_index(records)
     max_distance = max_hamming_for_similarity(cfg.cross_media_similarity_pct)
     desired_by_file: dict[str, list[dict[str, Any]]]
 
@@ -4477,6 +4479,7 @@ def run_cross_media_match_stage(
         }
         report_stage_complete("Stage 3e/8 image↔video frame match", len(image_paths), "images")
     else:
+        video_tree, video_refs_by_key = build_video_frame_hash_index(records)
         desired_by_file = {file_name: [] for file_name in current_files}
         write_status(
             cfg,
@@ -4535,6 +4538,23 @@ def run_cross_media_match_stage(
     if work and work_state == "computed":
         report_stage_complete("Stage 3f/8 video frame↔image match", len(video_paths), "videos")
     else:
+        current_video_hash_groups = {
+            scoped_file_name(cfg, video_path): normalize_video_frame_phashes(
+                records.get(scoped_file_name(cfg, video_path), {}).get("video_frame_phashes")
+            )
+            or []
+            for video_path in video_paths
+        }
+
+        image_tree = HammingBkTree()
+        for file_name, record in records.items():
+            if bool(record.get("is_video")):
+                continue
+            phash_hex = normalize_phash_hex(record.get("phash_hex"))
+            if phash_hex is None:
+                continue
+            image_tree.add(int(phash_hex, 16), file_name)
+
         write_status(
             cfg,
             stage="cross_media_video_to_image",
@@ -5677,7 +5697,8 @@ def main() -> None:
         raise RuntimeError(f"Input directory does not exist or is not a directory: {cfg.input_dir}")
 
     with TimedStep(f"scan media under {cfg.input_dir}"):
-        media_paths = discover_media_files(cfg.input_dir)
+        scan_stats = discover_media_files(cfg.input_dir)
+        media_paths = sorted(scan_stats)
     if not media_paths:
         print("No supported photos/videos found.")
         return
@@ -5690,7 +5711,7 @@ def main() -> None:
 
     if cfg.repair_only:
         media_items = build_media_items(cfg, image_paths, [], {})
-        changed_file_names = run_phash_gate_stage(cfg, table, records, media_items, [], {})
+        changed_file_names = run_phash_gate_stage(cfg, table, records, media_items, [], {}, scan_stats)
         cleared_processing: set[str] = set()
         if cfg.repair_image_masters:
             repair_changed, cleared_processing = repair_image_masters(cfg, table, records, media_items)
@@ -5775,6 +5796,7 @@ def main() -> None:
         media_items,
         video_paths,
         video_frame_map,
+        scan_stats,
     )
     changed_file_names |= run_cross_media_match_stage(
         cfg,
