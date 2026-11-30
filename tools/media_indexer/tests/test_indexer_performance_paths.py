@@ -53,6 +53,16 @@ class IndexerPerformancePathTests(unittest.TestCase):
             self.assertEqual(actual["clip_groups"], row["clip_groups"])
             self.assertEqual(actual["face_groups"], row["face_groups"])
 
+    def test_photo_batches_bound_gpu_work_and_keep_videos_separate(self):
+        def item(name, video=False):
+            return SimpleNamespace(file_name=name, frame_refs=[1] * (2 if video else 1), is_video=video)
+
+        items = [item("a"), item("b"), item("c"), item("movie", True), item("d")]
+        groups = indexer.clip_photo_batches(items, 2)
+        self.assertEqual([[i.file_name for i in group] for group in groups],
+                         [["a", "b"], ["c"], ["movie"], ["d"]])
+        self.assertEqual(list(indexer.clip_photo_batches(items, 1)), [[i] for i in items])
+
     def test_discovery_preserves_symlink_file_behavior(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

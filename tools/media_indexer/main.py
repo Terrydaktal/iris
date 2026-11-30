@@ -240,6 +240,7 @@ class AppConfig:
     clip_model: str
     max_face_embeddings_per_file: int
     clip_batch_size: int
+    clip_batch_files: bool
     easyocr_langs: list[str]
     easyocr_max_side: int
     easyocr_canvas_size: int
@@ -1164,6 +1165,7 @@ def parse_args() -> AppConfig:
         action="store_true",
         help="Run requested repair steps and exit without face/CLIP/OCR processing.",
     )
+    parser.add_argument('--clip-batch-files', action='store_true', help='Combine single-frame photos in a CLIP batch (uses more GPU memory).')
     args = parser.parse_args()
     input_dir = args.input_dir.resolve()
     paddle_python = Path(args.paddle_python).expanduser()
@@ -1182,6 +1184,7 @@ def parse_args() -> AppConfig:
         clip_model=args.clip_model,
         max_face_embeddings_per_file=args.max_face_embeddings_per_file,
         clip_batch_size=args.clip_batch_size,
+        clip_batch_files=args.clip_batch_files,
         easyocr_langs=[x.strip() for x in args.easyocr_langs.split(",") if x.strip()],
         easyocr_max_side=max(256, int(args.easyocr_max_side)),
         easyocr_canvas_size=max(256, int(args.easyocr_canvas_size)),
@@ -3506,6 +3509,71 @@ def run_face_stage(
     return changed
 
 
+def clip_photo_batches(items: list[MediaItem], size: int) -> Iterable[list[MediaItem]]:
+    batch: list[MediaItem] = []
+    for item in items:
+        if item.is_video or len(item.frame_refs) != 1:
+            if batch:
+                yield batch
+                batch = []
+            yield [item]
+            continue
+        batch.append(item)
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def embed_pending_clip_items(cfg, pending, embedder):
+    batch_size = cfg.clip_batch_size if cfg.clip_batch_files else 1
+    for batch in clip_photo_batches(pending, batch_size):
+        loaded = []
+        for item in batch:
+            write_status(cfg, stage="clip", state="starting_file", file_name=item.file_name)
+            try:
+                loaded.append((item, [read_image_bgr(frame.image_path) for frame in item.frame_refs]))
+            except Exception as exc:
+                yield item, None, exc
+        if not loaded:
+            continue
+        write_status(
+            cfg, stage="clip", state="encoding_file", file_name=loaded[0][0].file_name,
+            batch_files=[item.file_name for item, _ in loaded],
+            batch_size=cfg.clip_batch_size, frame_count=sum(len(frames) for _, frames in loaded),
+        )
+        try:
+            vectors = embedder.embed_frames([frame for _, frames in loaded for frame in frames])
+        except Exception as exc:
+            if is_gpu_runtime_error(exc):
+                write_status(cfg, stage="clip", state="fatal_gpu_error", error=compact_error_message(exc),
+                             file_name=loaded[0][0].file_name,
+                             batch_files=[item.file_name for item, _ in loaded])
+                raise RuntimeError(
+                    f"CLIP GPU runtime failed while embedding batch starting at {loaded[0][0].file_name}: "
+                    + compact_error_message(exc)
+                ) from exc
+            if len(loaded) == 1:
+                yield loaded[0][0], None, exc
+            else:
+                for item, frames in loaded:
+                    try:
+                        vectors = embedder.embed_frames(frames)
+                    except Exception as single_error:
+                        if is_gpu_runtime_error(single_error):
+                            raise
+                        yield item, None, single_error
+                    else:
+                        yield item, vectors, None
+            continue
+        offset = 0
+        for item, frames in loaded:
+            end = offset + len(frames)
+            yield item, vectors[offset:end], None
+            offset = end
+
+
 def run_clip_stage(
     cfg: AppConfig,
     table,
@@ -3530,64 +3598,18 @@ def run_clip_stage(
         ) from exc
     upsert_batch: list[dict[str, Any]] = []
     changed: set[str] = set()
-    pbar = progress(pending, desc="Stage 4a/8 CLIP embeddings", unit="file")
-    for file_index, item in enumerate(pbar, start=1):
-        pbar.set_postfix_str(shorten_for_status(item.file_name), refresh=True)
-        base = records.get(
-            item.file_name,
-            default_record(item.file_name, item.is_video, item.collection_id),
-        )
-        try:
-            write_status(
-                cfg,
-                stage="clip",
-                state="starting_file",
-                file_name=item.file_name,
-                file_index=file_index,
-                file_total=len(pending),
-                frame_count=len(item.frame_refs),
-            )
-            frames = [read_image_bgr(frame.image_path) for frame in item.frame_refs]
-            write_status(
-                cfg,
-                stage="clip",
-                state="encoding_file",
-                file_name=item.file_name,
-                file_index=file_index,
-                file_total=len(pending),
-                frame_count=len(item.frame_refs),
-                batch_size=cfg.clip_batch_size,
-            )
-            vectors = embedder.embed_frames(frames)
-        except Exception as exc:
-            message = compact_error_message(exc)
-            write_status(
-                cfg,
-                stage="clip",
-                state="failed_file",
-                file_name=item.file_name,
-                file_index=file_index,
-                file_total=len(pending),
-                frame_count=len(item.frame_refs),
-                error=message,
-            )
-            if is_gpu_runtime_error(exc):
-                write_status(
-                    cfg,
-                    stage="clip",
-                    state="fatal_gpu_error",
-                    file_name=item.file_name,
-                    file_index=file_index,
-                    file_total=len(pending),
-                    frame_count=len(item.frame_refs),
-                    error=message,
-                )
-                raise RuntimeError(
-                    f"CLIP GPU runtime failed while embedding {item.file_name}: {message}"
-                ) from exc
+    pbar = progress(embed_pending_clip_items(cfg, pending, embedder),
+                    desc="Stage 4a/8 CLIP embeddings", unit="file", total=len(pending))
+    for file_index, (item, vectors, error) in enumerate(pbar, start=1):
+        pbar.set_postfix_str(shorten_for_status(item.file_name), refresh=False)
+        if error is not None:
+            message = compact_error_message(error)
+            write_status(cfg, stage="clip", state="failed_file", file_name=item.file_name, error=message)
             print_error(f"[clip] failed: {item.file_name}: {message}")
             continue
-
+        base = records.get(item.file_name)
+        if base is None:
+            base = default_record(item.file_name, item.is_video, item.collection_id)
         base["is_video"] = item.is_video
         base["collection_id"] = item.collection_id
         base["clip_groups"] = [
