@@ -27,6 +27,209 @@ fn remember_duplicate_row(ui: &egui::Ui, id: egui::Id, top: f32) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct DuplicatePanel {
+    active: String,
+    groups: Option<Arc<DuplicateGroups>>,
+}
+
+type SimilarGroups = Vec<(String, String, Vec<SimilarFile>)>;
+
+struct DuplicateGroups {
+    current_is_video: bool,
+    sift_member_count: usize,
+    master_file_name: String,
+    displayed_sift_members: Vec<String>,
+    phash_similar_groups: SimilarGroups,
+    video_hash_similar_groups: SimilarGroups,
+    phash_unique_count: usize,
+    video_hash_unique_count: usize,
+}
+
+impl DuplicatePanel {
+    pub(crate) fn clear(&mut self) {
+        self.groups = None;
+    }
+
+    fn groups(&mut self, filename: &str, indices: &DatabaseIndices) -> Arc<DuplicateGroups> {
+        if self.active == filename
+            && let Some(groups) = &self.groups
+        {
+            return Arc::clone(groups);
+        }
+        let filename = filename.to_owned();
+        // Check if the current file is a video in the DB
+        let current_is_video = is_video_path(Path::new(&filename));
+
+        // Resolve grouped master: prefer the current image's SIFT
+        // component, then fall back through pHash/VideoHash.
+        let master_file_name = if current_is_video {
+            indices
+                .phash_master_by_file
+                .get(&filename)
+                .cloned()
+                .unwrap_or_else(|| filename.clone())
+        } else {
+            indices
+                .sift_root_by_file
+                .get(&filename)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let phash_master = indices
+                        .phash_master_by_file
+                        .get(&filename)
+                        .cloned()
+                        .unwrap_or_else(|| filename.clone());
+                    indices
+                        .sift_root_by_file
+                        .get(&phash_master)
+                        .cloned()
+                        .unwrap_or(phash_master)
+                })
+        };
+
+        // Fetch SIFT members in this group
+        let sift_members = indices
+            .sift_members_by_root
+            .get(&master_file_name)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut displayed_sift_members = Vec::new();
+        let mut displayed_seen = HashSet::new();
+        if displayed_seen.insert(filename.clone()) {
+            displayed_sift_members.push(filename.clone());
+        }
+        for member in &sift_members {
+            if displayed_seen.insert(member.clone()) {
+                displayed_sift_members.push(member.clone());
+            }
+        }
+
+        let phash_group_seeds: Vec<String> = if sift_members.is_empty() {
+            vec![master_file_name.clone()]
+        } else {
+            let mut seeds = Vec::new();
+            let mut seen = HashSet::new();
+            if seen.insert(master_file_name.clone()) {
+                seeds.push(master_file_name.clone());
+            }
+            for member in &sift_members {
+                if seen.insert(member.clone()) {
+                    seeds.push(member.clone());
+                }
+            }
+            seeds
+        };
+        let use_sift_seed_similarity = sift_members.len() > 1;
+
+        let mut phash_similar_groups: Vec<(String, String, Vec<SimilarFile>)> = Vec::new();
+        let mut video_hash_similar_groups: Vec<(String, String, Vec<SimilarFile>)> = Vec::new();
+        for (seed_index, seed) in phash_group_seeds.iter().enumerate() {
+            if let Some(items) = indices.similar_by_master.get(seed.as_str()) {
+                let mut group_items = items.clone();
+                let similarity_reference = if use_sift_seed_similarity {
+                    seed
+                } else {
+                    &filename
+                };
+                for item in &mut group_items {
+                    item.similarity_pct = similarity_to_active(
+                        similarity_reference,
+                        &item.file_name,
+                        &indices.phash_by_file,
+                        &indices.video_frame_phashes_by_file,
+                    );
+                }
+                if !group_items.iter().any(|item| item.file_name == *seed) {
+                    group_items.push(SimilarFile {
+                        file_name: seed.clone(),
+                        is_video: is_video_path(Path::new(seed)),
+                        similarity_pct: similarity_to_active(
+                            similarity_reference,
+                            seed,
+                            &indices.phash_by_file,
+                            &indices.video_frame_phashes_by_file,
+                        ),
+                    });
+                }
+                group_items.retain(|item| item.file_name != filename);
+                group_items.sort_by(|a, b| {
+                    b.similarity_pct
+                        .unwrap_or(f32::NEG_INFINITY)
+                        .partial_cmp(&a.similarity_pct.unwrap_or(f32::NEG_INFINITY))
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| a.file_name.cmp(&b.file_name))
+                });
+                let mut phash_items = Vec::new();
+                let mut video_hash_items = Vec::new();
+                for item in group_items {
+                    let item_is_video = item.is_video || is_video_path(Path::new(&item.file_name));
+                    if current_is_video && item_is_video {
+                        video_hash_items.push(item);
+                    } else {
+                        phash_items.push(item);
+                    }
+                }
+                if !phash_items.is_empty() {
+                    let section_label = if use_sift_seed_similarity {
+                        format!("SIFT master {} pHash similars", seed_index + 1)
+                    } else if current_is_video {
+                        "Active video pHash similars".to_string()
+                    } else {
+                        "Active image pHash similars".to_string()
+                    };
+                    phash_similar_groups.push((seed.clone(), section_label, phash_items));
+                }
+                if !video_hash_items.is_empty() {
+                    let section_label = if use_sift_seed_similarity {
+                        format!("SIFT master {} VideoHash similars", seed_index + 1)
+                    } else {
+                        "Active video VideoHash similars".to_string()
+                    };
+                    video_hash_similar_groups.push((seed.clone(), section_label, video_hash_items));
+                }
+            }
+        }
+        let mut phash_unique_files = HashSet::new();
+        for (seed, _, items) in &phash_similar_groups {
+            if seed != &filename {
+                phash_unique_files.insert(seed.clone());
+            }
+            for item in items {
+                phash_unique_files.insert(item.file_name.clone());
+            }
+        }
+        let phash_unique_count = phash_unique_files.len();
+        let mut video_hash_unique_files = HashSet::new();
+        for (seed, _, items) in &video_hash_similar_groups {
+            if seed != &filename {
+                video_hash_unique_files.insert(seed.clone());
+            }
+            for item in items {
+                video_hash_unique_files.insert(item.file_name.clone());
+            }
+        }
+        let video_hash_unique_count = video_hash_unique_files.len();
+
+        let sift_member_count = sift_members.len();
+
+        let groups = Arc::new(DuplicateGroups {
+            current_is_video,
+            sift_member_count,
+            master_file_name,
+            displayed_sift_members,
+            phash_similar_groups,
+            video_hash_similar_groups,
+            phash_unique_count,
+            video_hash_unique_count,
+        });
+        self.active = filename;
+        self.groups = Some(Arc::clone(&groups));
+        groups
+    }
+}
+
 impl eframe::App for ImageViewer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Err(error) = self.desktop.poll() {
@@ -173,6 +376,7 @@ impl eframe::App for ImageViewer {
             }
             self.metadata_loading = false;
             if result.load_exif {
+                self.exif_layout = None;
                 self.exif_data = result.exif_data;
                 self.side_panel_metadata_path = Some(result.path.clone());
                 self.metadata_loading_exif = false;
@@ -512,30 +716,25 @@ impl eframe::App for ImageViewer {
                             if self.exif_data.is_empty() {
                                 ui.label("No EXIF data available.");
                             } else {
-                                let filter = self.exif_search.to_lowercase();
-                                let filtered_lines: Vec<&str> = self.exif_data
-                                    .lines()
-                                    .filter(|line| {
-                                        if filter.is_empty() {
-                                            true
-                                        } else {
-                                            line.to_lowercase().contains(&filter)
-                                        }
-                                    })
-                                    .collect();
-
-                                if filtered_lines.is_empty() {
+                                let color = ui.visuals().text_color();
+                                if self.exif_layout.as_ref().is_none_or(|(query, old_color, galley)| {
+                                    query != &self.exif_search || *old_color != color
+                                        || galley.pixels_per_point != ui.ctx().pixels_per_point()
+                                }) {
+                                    let filter = self.exif_search.to_lowercase();
+                                    let filtered: Vec<_> = self.exif_data.lines()
+                                        .filter(|line| filter.is_empty() || line.to_lowercase().contains(&filter))
+                                        .collect();
+                                    let content = raw_exif_layout_job(&filtered, color);
+                                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(content));
+                                    self.exif_layout = Some((self.exif_search.clone(), color, galley));
+                                }
+                                let (_, _, galley) = self.exif_layout.as_ref().unwrap();
+                                if galley.is_empty() {
                                     ui.weak("No matching tags found.");
                                 } else {
                                     egui::ScrollArea::horizontal().show(ui, |ui| {
-                                        let content = raw_exif_layout_job(
-                                            &filtered_lines,
-                                            ui.visuals().text_color(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(content)
-                                            .selectable(true)
-                                        );
+                                        ui.add(egui::Label::new(Arc::clone(galley)).selectable(true));
                                     });
                                 }
                             }
@@ -561,162 +760,17 @@ impl eframe::App for ImageViewer {
                             if let Some(filename) = filename_opt {
                                 let indices = self.db_indices.as_ref().unwrap();
 
-                                // Check if the current file is a video in the DB
-                                let current_is_video = is_video_path(Path::new(&filename));
-
-                                // Resolve grouped master: prefer the current image's SIFT
-                                // component, then fall back through pHash/VideoHash.
-                                let master_file_name = if current_is_video {
-                                    indices.phash_master_by_file
-                                        .get(&filename)
-                                        .cloned()
-                                        .unwrap_or_else(|| filename.clone())
-                                } else {
-                                    indices.sift_root_by_file
-                                        .get(&filename)
-                                        .cloned()
-                                        .unwrap_or_else(|| {
-                                            let phash_master = indices.phash_master_by_file
-                                                .get(&filename)
-                                                .cloned()
-                                                .unwrap_or_else(|| filename.clone());
-                                            indices.sift_root_by_file
-                                                .get(&phash_master)
-                                                .cloned()
-                                                .unwrap_or(phash_master)
-                                        })
-                                };
-
-                                // Fetch SIFT members in this group
-                                let sift_members = indices.sift_members_by_root
-                                    .get(&master_file_name)
-                                    .cloned()
-                                    .unwrap_or_default();
-
-                                let mut displayed_sift_members = Vec::new();
-                                let mut displayed_seen = HashSet::new();
-                                if displayed_seen.insert(filename.clone()) {
-                                    displayed_sift_members.push(filename.clone());
-                                }
-                                for member in &sift_members {
-                                    if displayed_seen.insert(member.clone()) {
-                                        displayed_sift_members.push(member.clone());
-                                    }
-                                }
-
-                                let phash_group_seeds: Vec<String> = if sift_members.is_empty() {
-                                    vec![master_file_name.clone()]
-                                } else {
-                                    let mut seeds = Vec::new();
-                                    let mut seen = HashSet::new();
-                                    if seen.insert(master_file_name.clone()) {
-                                        seeds.push(master_file_name.clone());
-                                    }
-                                    for member in &sift_members {
-                                        if seen.insert(member.clone()) {
-                                            seeds.push(member.clone());
-                                        }
-                                    }
-                                    seeds
-                                };
+                                let groups = self.duplicate_panel.groups(&filename, indices);
+                                let DuplicateGroups {
+                                    current_is_video, sift_member_count, master_file_name, displayed_sift_members,
+                                    phash_similar_groups, video_hash_similar_groups,
+                                    phash_unique_count, video_hash_unique_count,
+                                } = groups.as_ref();
+                                let current_is_video = *current_is_video;
+                                let use_sift_seed_similarity = *sift_member_count > 1;
                                 let clip_embedded_files = Arc::clone(&indices.clip_embedded_files);
                                 let ocr_embedded_files = Arc::clone(&indices.ocr_embedded_files);
                                 let skipped_processing_files = Arc::clone(&indices.skipped_processing_files);
-                                let use_sift_seed_similarity = sift_members.len() > 1;
-
-                                let mut phash_similar_groups: Vec<(String, String, Vec<SimilarFile>)> = Vec::new();
-                                let mut video_hash_similar_groups: Vec<(String, String, Vec<SimilarFile>)> = Vec::new();
-                                for (seed_index, seed) in phash_group_seeds.iter().enumerate() {
-                                    if let Some(items) = indices.similar_by_master.get(seed.as_str()) {
-                                        let mut group_items = items.clone();
-                                        let similarity_reference = if use_sift_seed_similarity {
-                                            seed
-                                        } else {
-                                            &filename
-                                        };
-                                        for item in &mut group_items {
-                                            item.similarity_pct = similarity_to_active(
-                                                similarity_reference,
-                                                &item.file_name,
-                                                &indices.phash_by_file,
-                                                &indices.video_frame_phashes_by_file,
-                                            );
-                                        }
-                                        if !group_items.iter().any(|item| item.file_name == *seed) {
-                                            group_items.push(SimilarFile {
-                                                file_name: seed.clone(),
-                                                is_video: is_video_path(Path::new(seed)),
-                                                similarity_pct: similarity_to_active(
-                                                    similarity_reference,
-                                                    seed,
-                                                    &indices.phash_by_file,
-                                                    &indices.video_frame_phashes_by_file,
-                                                ),
-                                            });
-                                        }
-                                        group_items.retain(|item| item.file_name != filename);
-                                        group_items.sort_by(|a, b| {
-                                            b.similarity_pct
-                                                .unwrap_or(f32::NEG_INFINITY)
-                                                .partial_cmp(&a.similarity_pct.unwrap_or(f32::NEG_INFINITY))
-                                                .unwrap_or(Ordering::Equal)
-                                                .then_with(|| a.file_name.cmp(&b.file_name))
-                                        });
-                                        let mut phash_items = Vec::new();
-                                        let mut video_hash_items = Vec::new();
-                                        for item in group_items {
-                                            let item_is_video = item.is_video
-                                                || is_video_path(Path::new(&item.file_name));
-                                            if current_is_video && item_is_video {
-                                                video_hash_items.push(item);
-                                            } else {
-                                                phash_items.push(item);
-                                            }
-                                        }
-                                        if !phash_items.is_empty() {
-                                            let section_label = if use_sift_seed_similarity {
-                                                format!("SIFT master {} pHash similars", seed_index + 1)
-                                            } else if current_is_video {
-                                                "Active video pHash similars".to_string()
-                                            } else {
-                                                "Active image pHash similars".to_string()
-                                            };
-                                            phash_similar_groups.push((seed.clone(), section_label, phash_items));
-                                        }
-                                        if !video_hash_items.is_empty() {
-                                            let section_label = if use_sift_seed_similarity {
-                                                format!("SIFT master {} VideoHash similars", seed_index + 1)
-                                            } else {
-                                                "Active video VideoHash similars".to_string()
-                                            };
-                                            video_hash_similar_groups.push((
-                                                seed.clone(),
-                                                section_label,
-                                                video_hash_items,
-                                            ));
-                                        }
-                                    }
-                                }
-                                let mut phash_unique_files = HashSet::new();
-                                for (seed, _, items) in &phash_similar_groups {
-                                    if seed != &filename {
-                                        phash_unique_files.insert(seed.clone());
-                                    }
-                                    for item in items {
-                                        phash_unique_files.insert(item.file_name.clone());
-                                    }
-                                }
-                                let phash_unique_count = phash_unique_files.len();
-                                let mut video_hash_unique_files = HashSet::new();
-                                for (seed, _, items) in &video_hash_similar_groups {
-                                    if seed != &filename {
-                                        video_hash_unique_files.insert(seed.clone());
-                                    }
-                                    for item in items {
-                                        video_hash_unique_files.insert(item.file_name.clone());
-                                    }
-                                }
-                                let video_hash_unique_count = video_hash_unique_files.len();
 
                                 let roots = get_db_roots();
                                 ui.heading("👥 Duplicate Matches");
@@ -748,7 +802,7 @@ impl eframe::App for ImageViewer {
                                         });
                                         ui.add_space(6.0);
 
-                                        for member in &displayed_sift_members {
+                                        for member in displayed_sift_members {
                                             let expanded = self.expanded_duplicate_rows.contains(member);
                                             let Some((row_id, row_top)) = visible_duplicate_row(ui, ("sift", &master_file_name, member, expanded), side_thumb + 30.0) else { continue };
                                             let source_path_opt = resolve_source_path(&roots, member).ok();
@@ -756,9 +810,9 @@ impl eframe::App for ImageViewer {
                                             let res_size_str = source_path_opt.as_ref()
                                                 .map(|p| self.get_duplicate_media_info(p, member, member_is_video))
                                                 .unwrap_or_else(|| "n/a".to_string());
-                                            let sift_str = if sift_members.len() <= 1 && member == &filename {
+                                            let sift_str = if *sift_member_count <= 1 && member == &filename {
                                                 "SIFT: no grouped match".to_string()
-                                            } else if member == &master_file_name {
+                                            } else if member == master_file_name {
                                                 "SIFT: group root".to_string()
                                             } else {
                                                 sift_info_line(&self.db_indices.as_ref().unwrap().sift_info_by_file, member)
@@ -848,8 +902,8 @@ impl eframe::App for ImageViewer {
                                     // 2. pHash and VideoHash similars grouped by SIFT master/member seed
                                     let mut rendered_similar_section = false;
                                     for (section_title, similar_groups, unique_count) in [
-                                        ("pHash similars", &phash_similar_groups, phash_unique_count),
-                                        ("VideoHash similars", &video_hash_similar_groups, video_hash_unique_count),
+                                        ("pHash similars", phash_similar_groups, phash_unique_count),
+                                        ("VideoHash similars", video_hash_similar_groups, video_hash_unique_count),
                                     ] {
                                         if similar_groups.is_empty() {
                                             continue;

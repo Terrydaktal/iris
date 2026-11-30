@@ -585,6 +585,8 @@ pub(crate) struct ImageViewer {
     pub(crate) on_demand_embed_rx: Option<Receiver<Result<OnDemandEmbedResult, String>>>,
     pub(crate) compare_target: Option<PathBuf>,
     pub(crate) sift_pair_overlay: Option<String>,
+    pub(crate) duplicate_panel: super::runtime::DuplicatePanel,
+    pub(crate) exif_layout: Option<(String, egui::Color32, Arc<egui::Galley>)>,
     pub(crate) expanded_duplicate_rows: HashSet<String>,
     pub(crate) sift_running: bool,
     pub(crate) sift_rx: Option<Receiver<Result<String, String>>>,

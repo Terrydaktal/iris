@@ -70,6 +70,7 @@ impl ImageViewer {
         self.metadata_loading_exif = request_exif;
         self.metadata_loading_layout = request_layout;
         if request_exif {
+            self.exif_layout = None;
             self.exif_data = "Loading metadata...".to_string();
             self.side_panel_metadata_path = None;
         }

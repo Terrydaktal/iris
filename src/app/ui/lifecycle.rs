@@ -218,6 +218,8 @@ impl ImageViewer {
             // SIFT defaults
             compare_target: None,
             sift_pair_overlay: None,
+            duplicate_panel: Default::default(),
+            exif_layout: None,
             expanded_duplicate_rows: HashSet::new(),
             sift_running: false,
             sift_rx: None,
@@ -418,6 +420,7 @@ impl ImageViewer {
                     indices.skipped_processing_files = Arc::new(data.skipped_processing_files);
                     indices.basename_to_db_filename = Arc::new(basenames);
                 }
+                self.duplicate_panel.clear();
                 self.db_supplemental_loaded = true;
                 self.missing_video_stills.get_mut().clear();
                 self.video_still_cache.get_mut().clear();
