@@ -1518,45 +1518,50 @@ def migrate_row_to_current_schema(old_row: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
-def load_records(table) -> dict[str, dict[str, Any]]:
-    with TimedStep("Stage 0e/8 Startup load DB rows into memory"):
-        try:
-            rows = table.to_arrow().to_pylist()
-        except Exception:
-            return {}
-
-    records: dict[str, dict[str, Any]] = {}
-    for row in progress(rows, desc="Stage 0f/8 Startup normalize DB rows", unit="row"):
-        file_name = row["file_name"]
-        records[file_name] = {
-            "file_name": file_name,
-            "collection_id": row.get("collection_id"),
-            "is_video": row.get("is_video"),
-            "source_size": row.get("source_size"),
-            "source_mtime_ns": row.get("source_mtime_ns"),
-            "image_width": row.get("image_width"),
-            "image_height": row.get("image_height"),
-            "faces": row.get("faces"),
-            "phash_hex": row.get("phash_hex"),
-            "video_frame_phashes": normalize_video_frame_phashes(row.get("video_frame_phashes")),
-            "skip_processing": row.get("skip_processing"),
-            "dedupe_match_file": row.get("dedupe_match_file"),
-            "dedupe_similarity_pct": row.get("dedupe_similarity_pct"),
-            "cross_media_matches": normalize_cross_media_matches(row.get("cross_media_matches")),
-            "sift_match_file": row.get("sift_match_file"),
-            "sift_match_score": row.get("sift_match_score"),
-            "sift_match_inliers": row.get("sift_match_inliers"),
-            "sift_match_good_matches": row.get("sift_match_good_matches"),
-            "sift_match_inlier_ratio": row.get("sift_match_inlier_ratio"),
-            "sift_match_checked": row.get("sift_match_checked"),
-            "processing_error_stage": row.get("processing_error_stage"),
-            "processing_error": row.get("processing_error"),
-            "face_groups": row.get("face_groups"),
-            "clip_groups": row.get("clip_groups"),
-            "ocr_groups": row.get("ocr_groups"),
+def compact_groups(row: pa.Scalar, field: str) -> list[dict[str, Any]] | None:
+    if not row.is_valid:
+        return None
+    # Keep vector buffers in Arrow. Stage-completion checks only need timestamps,
+    # validity and length; ANN rebuilds and upserts materialize just their batch.
+    return [
+        {
+            "timestamp_sec": group["timestamp_sec"].as_py(),
+            field: group[field] if group[field].is_valid else None,
         }
+        for group in row.values
+    ]
+
+
+def load_records(table) -> dict[str, dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
+    vector_fields = {"face_groups": "face_embeddings", "clip_groups": "clip_embedding"}
+    with TimedStep("Stage 0e/8 Startup stream DB rows"):
+        batches = table.search().limit(None).to_batches(batch_size=2048)
+        with progress(None, total=table.count_rows(), desc="Stage 0f/8 Startup normalize DB rows", unit="row") as bar:
+            for batch in batches:
+                columns = {name: batch[name] for name in vector_fields}
+                light = batch.select([name for name in batch.schema.names if name not in columns])
+                for i, row in enumerate(light.to_pylist()):
+                    row["video_frame_phashes"] = normalize_video_frame_phashes(row.get("video_frame_phashes"))
+                    row["cross_media_matches"] = normalize_cross_media_matches(row.get("cross_media_matches"))
+                    for name, column in columns.items():
+                        row[name] = compact_groups(column[i], vector_fields[name])
+                    records[row["file_name"]] = row
+                bar.update(batch.num_rows)
     print_info(f"{format_stage_label('Stage 0f/8 Startup normalize DB rows')}: loaded {len(records)} DB rows")
     return records
+
+
+def materialize_record(record: dict[str, Any]) -> dict[str, Any]:
+    result = dict(record)
+    for key in ("face_groups", "clip_groups"):
+        if record.get(key) is not None:
+            result[key] = [
+                {name: value.as_py() if isinstance(value, pa.Scalar) else value
+                 for name, value in group.items()}
+                for group in record[key]
+            ]
+    return result
 
 
 def escape_sql(value: str) -> str:
@@ -1582,7 +1587,7 @@ def upsert_records_to_table(table, batch: list[dict[str, Any]]) -> None:
         # Keep the newest queued version of each row when a stage touches it twice.
         batch_by_file[record["file_name"]] = record
     batch = list(batch_by_file.values())
-    arrow_batch = pa.Table.from_pylist(batch, schema=SCHEMA)
+    arrow_batch = pa.Table.from_pylist([materialize_record(row) for row in batch], schema=SCHEMA)
     if hasattr(table, "merge_insert"):
         (
             table.merge_insert("file_name")
@@ -4803,6 +4808,8 @@ def clip_vector_for_record(record: dict[str, Any] | None) -> np.ndarray | None:
         return None
     for group in groups:
         vector = group.get("clip_embedding")
+        if isinstance(vector, (pa.ListScalar, pa.FixedSizeListScalar)) and len(vector):
+            return vector.values.to_numpy(zero_copy_only=False)
         if isinstance(vector, (list, tuple)) and vector:
             return np.asarray(vector, dtype=np.float32)
     return None
@@ -5318,6 +5325,8 @@ def ensure_ann_table(db, table_name: str, schema: pa.Schema):
 
 
 def safe_vector(vec: Any, expected_dim: int) -> list[float] | None:
+    if isinstance(vec, pa.Scalar):
+        vec = vec.as_py()
     if not isinstance(vec, (list, tuple)):
         return None
     if len(vec) != expected_dim:
@@ -5379,7 +5388,7 @@ def build_clip_ann_rows(
             continue
         for group in groups:
             vec = group.get("clip_embedding")
-            if not isinstance(vec, (list, tuple)) or len(vec) == 0:
+            if not isinstance(vec, (list, tuple, pa.ListScalar, pa.FixedSizeListScalar)) or len(vec) == 0:
                 continue
             if dim is None:
                 dim = len(vec)
@@ -5408,7 +5417,7 @@ def infer_clip_vector_dim(records: dict[str, dict[str, Any]], file_names: set[st
             continue
         for group in groups:
             vec = group.get("clip_embedding")
-            if isinstance(vec, (list, tuple)) and len(vec) > 0:
+            if isinstance(vec, (list, tuple, pa.ListScalar, pa.FixedSizeListScalar)) and len(vec) > 0:
                 return len(vec)
     return None
 
@@ -5516,7 +5525,7 @@ def delete_ann_rows_for_files_from_all_ann(cfg: AppConfig, file_names: set[str])
 
 
 def ensure_ann_index(table, index_name: str, stage_label: str) -> None:
-    if table.to_arrow().num_rows == 0:
+    if table.count_rows() == 0:
         return
     index_names = {index.name for index in table.list_indices()}
     if index_name in index_names:
