@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import os
+import select
 import sys
 from pathlib import Path
 
@@ -13,7 +15,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Compute CLIP and/or face embeddings for a single image path."
     )
-    parser.add_argument("--image", required=True, type=Path)
+    parser.add_argument("--image", type=Path)
+    parser.add_argument("--serve", action="store_true")
     parser.add_argument("--clip", action="store_true")
     parser.add_argument("--faces", action="store_true")
     parser.add_argument(
@@ -25,7 +28,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def emit(payload: dict) -> int:
-    print(json.dumps(payload, ensure_ascii=True))
+    print(json.dumps(payload, ensure_ascii=True), flush=True)
     return 0
 
 
@@ -55,22 +58,6 @@ def clear_cuda_cache() -> None:
     except Exception:
         pass
     gc.collect()
-
-
-def compute_clip_embedding(frame, clip_embedder_cls, model_name: str, oom_predicate) -> list[float] | None:
-    clip = None
-    try:
-        clip = clip_embedder_cls(model_name, 1)
-        vectors = clip.embed_frames([frame])
-        return vectors[0] if vectors else None
-    except Exception as exc:
-        if not oom_predicate(exc):
-            raise
-        clip = None
-        clear_cuda_cache()
-        clip = clip_embedder_cls(model_name, 1, device="cpu")
-        vectors = clip.embed_frames([frame])
-        return vectors[0] if vectors else None
 
 
 def detect_face_details(frame, face_embedder) -> list[dict]:
@@ -132,65 +119,94 @@ def detect_face_details(frame, face_embedder) -> list[dict]:
     return []
 
 
+class EmbeddingModels:
+    def __init__(self):
+        sys.path.insert(0, str(resolve_media_indexer_root()))
+        import main as indexer
+
+        self.api = indexer
+        self.clip = None
+        self.face = None
+
+    def request(self, request):
+        path = Path(request["image"]).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"image does not exist: {path}")
+        want_details = bool(request.get("face_details"))
+        want_faces = want_details or bool(request.get("faces"))
+        want_clip = bool(request.get("clip")) or not want_faces
+        frame = self.api.read_image_bgr(path)
+        clip_embedding = None
+        face_embeddings = []
+        face_details = []
+        if want_clip:
+            if self.face is not None:
+                self.face = None
+                clear_cuda_cache()
+            try:
+                if self.clip is None:
+                    self.clip = self.api.ClipEmbedder(self.api.DEFAULT_CLIP_MODEL, 1)
+                vectors = self.clip.embed_frames([frame])
+                clip_embedding = vectors[0] if vectors else None
+            except Exception as exc:
+                if not self.api.is_cuda_oom_error(exc):
+                    raise
+                self.clip = None
+            if self.clip is None:
+                # Leave the failed CUDA frame and traceback before releasing allocator caches.
+                clear_cuda_cache()
+                cpu_model = self.api.ClipEmbedder(self.api.DEFAULT_CLIP_MODEL, 1, device="cpu")
+                vectors = cpu_model.embed_frames([frame])
+                clip_embedding = vectors[0] if vectors else None
+        if want_faces:
+            if self.clip is not None:
+                self.clip = None
+                clear_cuda_cache()
+            if self.face is None:
+                self.face = self.api.FaceEmbedder(self.api.default_insightface_root())
+            if want_details:
+                face_details = detect_face_details(frame, self.face)
+                face_embeddings = [detail["embedding"] for detail in face_details]
+            else:
+                face_embeddings = self.face.detect_and_embed_frame(frame)
+        return dict(ok=True, clip_embedding=clip_embedding,
+                    face_embeddings=face_embeddings, face_details=face_details)
+
+
 def main() -> int:
     args = parse_args()
-    if args.face_details:
-        args.faces = True
-    if not args.clip and not args.faces:
-        args.clip = True
-        args.faces = True
-
-    image_path = args.image.expanduser()
-    if not image_path.is_file():
-        return emit({"ok": False, "error": f"image does not exist: {image_path}"})
-
-    # Reuse the integrated media indexer implementation and model configuration.
-    media_indexer_root = resolve_media_indexer_root()
-    sys.path.insert(0, str(media_indexer_root))
+    if not args.serve and not args.image:
+        return emit({"ok": False, "error": "--image is required"})
     try:
-        from main import (
-            ClipEmbedder,
-            DEFAULT_CLIP_MODEL,
-            FaceEmbedder,
-            default_insightface_root,
-            is_cuda_oom_error,
-            read_image_bgr,
-        )
+        with contextlib.redirect_stdout(sys.stderr):
+            models = EmbeddingModels()
     except Exception as exc:
         return emit({"ok": False, "error": f"failed to import media_indexer main.py: {exc}"})
 
-    try:
-        frame = read_image_bgr(image_path)
-        clip_embedding = None
-        face_embeddings: list[list[float]] = []
-        face_details: list[dict] = []
+    def handle(request):
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                return models.request(request)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
-        if args.clip:
-            clip_embedding = compute_clip_embedding(
-                frame,
-                ClipEmbedder,
-                DEFAULT_CLIP_MODEL,
-                is_cuda_oom_error,
-            )
+    if not args.serve:
+        request = dict(image=str(args.image), face_details=args.face_details,
+                       clip=args.clip or not (args.faces or args.face_details),
+                       faces=args.faces or not (args.clip or args.face_details))
+        return emit(handle(request))
 
-        if args.faces:
-            face = FaceEmbedder(default_insightface_root())
-            if args.face_details:
-                face_details = detect_face_details(frame, face)
-                face_embeddings = [detail["embedding"] for detail in face_details]
-            else:
-                face_embeddings = face.detect_and_embed_frame(frame)
-
-        return emit(
-            {
-                "ok": True,
-                "clip_embedding": clip_embedding,
-                "face_embeddings": face_embeddings,
-                "face_details": face_details,
-            }
-        )
-    except Exception as exc:
-        return emit({"ok": False, "error": str(exc)})
+    while select.select([sys.stdin], [], [], 30)[0]:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            request = json.loads(line)
+        except ValueError as exc:
+            emit({"ok": False, "error": str(exc)})
+        else:
+            emit(handle(request))
+    return 0
 
 
 if __name__ == "__main__":

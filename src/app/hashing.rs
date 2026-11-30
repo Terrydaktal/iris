@@ -243,7 +243,114 @@ pub(crate) fn run_sift_repair_for_files(file_names: &[String]) -> Result<SiftRep
     })
 }
 
+struct EmbeddingWorker {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl EmbeddingWorker {
+    fn start() -> Result<Self> {
+        use std::process::Stdio;
+        let dir = resolve_media_indexer_dir();
+        let env = std::env::var_os("UV_PROJECT_ENVIRONMENT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".venv"));
+        let interpreter = dir.join(env).join("bin/python");
+        let mut cmd = if interpreter.is_file() {
+            Command::new(interpreter)
+        } else {
+            let mut uv = Command::new("uv");
+            uv.env("UV_CACHE_DIR", "/data/.cache/uv");
+            uv.args(["run", "python"]);
+            uv
+        };
+        let mut child = cmd
+            .current_dir(&dir)
+            .arg("-u")
+            .arg(resolve_on_demand_embeddings_script_path())
+            .arg("--serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input = child.stdin.take().expect("piped stdin");
+        let output = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    fn request(&mut self, image: &Path, flags: &[&str]) -> Result<Value> {
+        use std::io::{BufRead, Write};
+        let request = serde_json::json!({
+            "image": image, "clip": flags.contains(&"--clip"),
+            "faces": flags.contains(&"--faces"), "face_details": flags.contains(&"--face-details"),
+        });
+        writeln!(self.input, "{request}")?;
+        self.input.flush()?;
+        let mut reply = String::new();
+        if self.output.read_line(&mut reply)? == 0 {
+            bail!("Embedding worker exited before replying");
+        }
+        Ok(serde_json::from_str(&reply)?)
+    }
+}
+
+impl Drop for EmbeddingWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn reused_embedding(image: &Path, flags: &[&str]) -> Result<Value> {
+    static WORKER: std::sync::OnceLock<Mutex<Option<EmbeddingWorker>>> = std::sync::OnceLock::new();
+    let mut slot = WORKER
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow!("Embedding worker unavailable"))?;
+    if let Some(worker) = slot.as_mut()
+        && worker.child.try_wait()?.is_some()
+    {
+        *slot = None;
+    }
+    let worker = match slot.as_mut() {
+        Some(worker) => worker,
+        None => slot.insert(EmbeddingWorker::start()?),
+    };
+    let result = worker.request(image, flags);
+    if result.is_err() {
+        // Do not replay an inference after a broken pipe; the GPU process may have crashed.
+        *slot = None;
+    }
+    result
+}
+
 fn run_on_demand_embedding_helper(image_path: &Path, flags: &[&str]) -> Result<Value> {
+    let payload = if cfg!(unix)
+        && std::env::var_os("IRIS_ON_DEMAND_EMBED_SCRIPT").is_none()
+        && image_path.to_str().is_some()
+    {
+        reused_embedding(image_path, flags)?
+    } else {
+        run_single_embedding(image_path, flags)?
+    };
+    if !payload.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        bail!(
+            "{}",
+            payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Embedding helper failed")
+        );
+    }
+    Ok(payload)
+}
+
+fn run_single_embedding(image_path: &Path, flags: &[&str]) -> Result<Value> {
     let media_indexer_dir = resolve_media_indexer_dir();
     let helper_script = resolve_on_demand_embeddings_script_path();
     let mut cmd = Command::new("uv");
