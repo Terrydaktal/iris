@@ -15,6 +15,7 @@ receipt:
 		--input build-support/app_version.py \
 		--input build-support/app_version.rs \
 		--input build-support/app_version_runtime.rs \
+		--input tools/region_match.py \
 		--directory src \
 		--env RUSTFLAGS --env CARGO_ENCODED_RUSTFLAGS --env RUSTC \
 		--env CARGO_BUILD_TARGET --env SOURCE_DATE_EPOCH \

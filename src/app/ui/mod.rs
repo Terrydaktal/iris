@@ -1,5 +1,6 @@
 use super::*;
 
+pub(crate) mod advanced_search;
 mod core;
 mod face;
 mod gallery;

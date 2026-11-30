@@ -45,6 +45,7 @@ pub(crate) enum OpenRequest {
 
 #[derive(Clone)]
 pub(crate) struct SearchSnapshot {
+    pub(crate) advanced_clip: super::ui::advanced_search::AdvancedClipInputs,
     pub(crate) gallery_scan_generation: u64,
     pub(crate) semantic_query: String,
     pub(crate) applied_filename_query: String,
@@ -265,6 +266,7 @@ pub(crate) struct SemanticSearchWorkerResult {
     pub(crate) indexed_items: usize,
     pub(crate) folder_scope: String,
     pub(crate) display_label: String,
+    pub(crate) details: Option<String>,
 }
 
 pub(crate) struct SemanticDateSortWorkerResult {
@@ -484,6 +486,7 @@ pub(crate) struct EditorSource {
     pub(crate) preview: egui::ColorImage,
 }
 pub(crate) struct ImageViewer {
+    pub(crate) advanced_clip: super::ui::advanced_search::AdvancedClipState,
     pub(crate) diagnostics: DiagnosticState,
     pub(crate) shutdown_cleanup: ShutdownCleanup,
     pub(crate) desktop: DesktopIntegration,

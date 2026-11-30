@@ -113,6 +113,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn invalidate_background_searches(&mut self) {
+        self.advanced_clip.cancel();
         self.semantic_search_generation = self.semantic_search_generation.wrapping_add(1);
         self.search_token.store(
             self.semantic_search_generation,
@@ -200,6 +201,9 @@ impl ImageViewer {
     }
 
     pub(crate) fn run_semantic_search_mode(&mut self, mode: SearchMode, ctx: &egui::Context) {
+        if mode == SearchMode::Clip && self.run_pending_advanced_clip(ctx) {
+            return;
+        }
         match mode {
             SearchMode::Filename => {}
             SearchMode::Clip => self.search_clip_now(ctx),
@@ -209,6 +213,7 @@ impl ImageViewer {
 
     pub(crate) fn current_search_snapshot(&self) -> SearchSnapshot {
         SearchSnapshot {
+            advanced_clip: self.advanced_clip.inputs.clone(),
             gallery_scan_generation: self.gallery_scan_generation,
             semantic_query: self.semantic_query.clone(),
             applied_filename_query: self.applied_filename_query.clone(),
@@ -226,6 +231,7 @@ impl ImageViewer {
 
     pub(crate) fn same_search_snapshot(left: &SearchSnapshot, right: &SearchSnapshot) -> bool {
         left.semantic_query == right.semantic_query
+            && left.advanced_clip == right.advanced_clip
             && left.gallery_scan_generation == right.gallery_scan_generation
             && left.applied_filename_query == right.applied_filename_query
             && left.filename_search_results == right.filename_search_results
@@ -311,6 +317,7 @@ impl ImageViewer {
 
     pub(crate) fn apply_search_snapshot(&mut self, snapshot: SearchSnapshot, ctx: &egui::Context) {
         self.invalidate_background_searches();
+        self.advanced_clip.inputs = snapshot.advanced_clip;
         let stale_filenames = snapshot.gallery_scan_generation != self.gallery_scan_generation;
         self.semantic_query = snapshot.semantic_query;
         self.applied_filename_query = snapshot.applied_filename_query;
@@ -474,7 +481,20 @@ impl ImageViewer {
     }
 
     pub(crate) fn submit_semantic_search(&mut self, ctx: &egui::Context) {
+        if self.semantic_mode == SearchMode::Clip && self.advanced_clip.inputs.has_clip_filters() {
+            self.submit_advanced_clip(ctx);
+            return;
+        }
+        if self.semantic_mode == SearchMode::Ocr
+            && let Err(error) = self.advanced_clip.inputs.date_range()
+        {
+            self.semantic_status = error.to_string();
+            return;
+        }
         self.push_search_history();
+        if self.advanced_clip.busy() {
+            self.invalidate_background_searches();
+        }
         self.cancel_semantic_date_sort();
         if self.semantic_mode == SearchMode::Filename {
             self.apply_filename_search();
@@ -673,6 +693,7 @@ impl ImageViewer {
         }
 
         if let Some(request) = self.clip_query_to_pending_request(&q) {
+            self.advanced_clip.inputs.use_similarity_image(&request, &q);
             self.clear_semantic_results();
             self.run_search_request_now(request, ctx);
             return;
@@ -750,6 +771,7 @@ impl ImageViewer {
                 indexed_items,
                 folder_scope,
                 display_label: "CLIP".to_string(),
+                details: None,
             }));
             ctx_clone.request_repaint();
             task.complete();
@@ -777,6 +799,19 @@ impl ImageViewer {
             }
         };
 
+        if self.advanced_clip.inputs.enabled {
+            self.semantic_query = path.to_string_lossy().into_owned();
+            // Keep the text editor from inserting the same clipboard URI again.
+            if pasted_text.is_some() {
+                ctx.input_mut(|input| {
+                    input
+                        .events
+                        .retain(|event| !matches!(event, egui::Event::Paste(_)));
+                });
+            }
+            ctx.request_repaint();
+            return;
+        }
         let request = PendingSearchRequest::Similar {
             db_file_name: None,
             media_path: path.clone(),
@@ -787,6 +822,13 @@ impl ImageViewer {
     }
 
     pub(crate) fn search_ocr_now(&mut self, ctx: &egui::Context) {
+        let dates = match self.advanced_clip.inputs.date_range() {
+            Ok(dates) => dates,
+            Err(error) => {
+                self.semantic_status = error.to_string();
+                return;
+            }
+        };
         self.cancel_semantic_date_sort();
         self.semantic_search_generation = self.semantic_search_generation.wrapping_add(1);
         self.pending_similarity_source = None;
@@ -820,7 +862,12 @@ impl ImageViewer {
         self.semantic_results_mode = None;
         self.pending_similarity_source = None;
         self.pending_similarity_label = None;
-        self.semantic_status = "Searching OCR index...".to_string();
+        self.semantic_status = if dates.is_active() {
+            "Searching OCR index and filtering by date..."
+        } else {
+            "Searching OCR index..."
+        }
+        .into();
         let ctx_clone = ctx.clone();
         let token = Arc::clone(&self.search_token);
         let diagnostics = self.diagnostics.clone();
@@ -828,7 +875,7 @@ impl ImageViewer {
             let task = diagnostics.task_guard("ocr_search");
             let started = Instant::now();
             let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
-            let rows = search_ocr_index(
+            let mut rows = search_ocr_index(
                 &ocr_index,
                 &q,
                 match_threshold,
@@ -836,9 +883,21 @@ impl ImageViewer {
                 &folder_scope,
                 &cancelled,
             );
+            let before_dates = rows.len();
+            if dates.is_active() && !cancelled() {
+                let roots = get_db_roots();
+                rows.retain(|row| {
+                    !cancelled()
+                        && resolve_source_path(&roots, &row.file_name)
+                            .is_ok_and(|path| dates.matches(&path, row.is_video))
+                });
+            }
             if cancelled() {
                 return;
             }
+            let details = dates
+                .is_active()
+                .then(|| format!("Date range: {}/{before_dates} passed.", rows.len()));
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
                 mode: SearchMode::Ocr,
@@ -848,6 +907,7 @@ impl ImageViewer {
                 indexed_items,
                 folder_scope,
                 display_label: "OCR".to_string(),
+                details,
             }));
             ctx_clone.request_repaint();
             task.complete();
@@ -939,6 +999,7 @@ impl ImageViewer {
                 indexed_items,
                 folder_scope: label.to_string(),
                 display_label: "CLIP-similar".to_string(),
+                details: None,
             }));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -1079,6 +1140,7 @@ impl ImageViewer {
                 indexed_items,
                 folder_scope: label.clone(),
                 display_label: format!("person ({label})"),
+                details: None,
             }));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -1227,11 +1289,19 @@ impl ImageViewer {
         ctx: &egui::Context,
     ) {
         self.push_search_history();
+        if self.advanced_clip.busy() {
+            self.invalidate_background_searches();
+            self.pending_semantic_search_mode = None;
+        }
+        self.advanced_clip.inputs.enabled = false;
+        let label = Self::label_for_request(&request);
+        self.advanced_clip
+            .inputs
+            .use_similarity_image(&request, &label);
         // Related-image searches are gallery searches. Leave the current image
         // viewer immediately so the pending and completed results are visible.
         self.show_grid = true;
         self.back_target_is_gallery = false;
-        let label = Self::label_for_request(&request);
         self.semantic_mode = SearchMode::Clip;
         self.semantic_query = label.clone();
         self.clear_semantic_results();

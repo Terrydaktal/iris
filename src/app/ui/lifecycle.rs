@@ -213,6 +213,7 @@ impl ImageViewer {
             semantic_status: "Ready. Enter a phrase and press Search.".to_string(),
             pending_search_request: None,
             pending_semantic_search_mode: None,
+            advanced_clip: Default::default(),
             on_demand_embed_rx: None,
 
             // SIFT defaults
@@ -432,6 +433,7 @@ impl ImageViewer {
                         "CLIP, OCR, duplicate, and SIFT indexes ready.".to_string();
                 }
                 if self.semantic_result_order != SemanticResultOrder::BestMatch
+                    && !self.advanced_clip.busy()
                     && !self.semantic_results.is_empty()
                     && self.pending_search_request.is_none()
                     && self.pending_semantic_search_mode.is_none()
@@ -472,6 +474,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn fail_db_load(&mut self, err: String) {
+        self.advanced_clip.cancel();
         self.db_loading = false;
         self.db_supplemental_loaded = false;
         self.db_supplemental_loading = false;

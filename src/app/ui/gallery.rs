@@ -212,12 +212,13 @@ impl ImageViewer {
             if (self.semantic_mode == SearchMode::Clip || self.semantic_mode == SearchMode::Ocr) && !self.db_loaded && !self.db_loading {
                 self.start_lazy_db_load(ctx);
             }
-            let (clip_paste_shortcut_pressed, clip_pasted_text) = if self.semantic_mode == SearchMode::Clip {
+            let clip_mode = self.semantic_mode == SearchMode::Clip;
+            let (clip_paste_shortcut_pressed, clip_pasted_text) = if clip_mode {
                 clipboard_paste_signal(ui)
             } else {
                 (false, None)
             };
-            if self.semantic_mode == SearchMode::Clip {
+            if clip_mode {
                 if let Some(text) = clip_pasted_text.as_deref() {
                     if image_path_from_pasted_text(text).is_some() {
                         self.search_clip_from_clipboard_image(ui.ctx(), Some(text), false);
@@ -233,12 +234,16 @@ impl ImageViewer {
 
             // Toolbar Controls
             let old_mode = self.semantic_mode;
+            let old_advanced = self.advanced_clip.inputs.enabled;
             let old_result_order = self.semantic_result_order;
             ui.horizontal(|ui| {
                 ui.label("Mode:");
                 ui.selectable_value(&mut self.semantic_mode, SearchMode::Filename, "Filename");
                 ui.selectable_value(&mut self.semantic_mode, SearchMode::Clip, "CLIP");
                 ui.selectable_value(&mut self.semantic_mode, SearchMode::Ocr, "OCR");
+                if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
+                    ui.toggle_value(&mut self.advanced_clip.inputs.enabled, "Advanced");
+                }
 
                 ui.add_space(12.0);
                 ui.checkbox(&mut self.semantic_video_only, "Videos only");
@@ -315,9 +320,20 @@ impl ImageViewer {
                 self.semantic_results_mode = None;
                 self.pending_semantic_search_mode = None;
             }
+            if (self.semantic_mode != old_mode || self.advanced_clip.inputs.enabled != old_advanced)
+                && self.advanced_clip.busy()
+            {
+                self.invalidate_background_searches();
+                self.pending_semantic_search_mode = None;
+                self.semantic_status = "Advanced CLIP search cancelled.".into();
+            }
             ui.add_space(6.0);
 
-            ui.horizontal(|ui| {
+            let advanced = matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr)
+                && self.advanced_clip.inputs.enabled;
+            let mut submit = false;
+            let mut apply_cutoff = false;
+            ui.horizontal_wrapped(|ui| {
                 let hint = match self.semantic_mode {
                     SearchMode::Filename => "Filter by filename...",
                     SearchMode::Clip => "Describe the photo or paste an image with Ctrl+V",
@@ -339,20 +355,26 @@ impl ImageViewer {
                     ui.add_space(8.0);
                 }
                 if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
+                    let live_cutoff = advanced && self.semantic_mode == SearchMode::Clip;
                     let mut threshold_percent = self.semantic_match_threshold * 100.0;
                     let threshold_response = ui.add(
                         egui::Slider::new(&mut threshold_percent, 0.0..=100.0)
-                            .text("Min match")
+                            .text(if self.semantic_mode == SearchMode::Clip { "Min CLIP match" } else { "Min match" })
                             .suffix("%")
+                            .update_while_editing(!live_cutoff)
                             .step_by(1.0),
                     );
                     if threshold_response.changed() {
                         self.semantic_match_threshold =
                             (threshold_percent / 100.0).clamp(0.0, 1.0);
                     }
-                    threshold_response.on_hover_text(
-                        "Applied when Search is pressed. 0% is the default and keeps every match; OCR uses the fraction of query words matched.",
-                    );
+                    apply_cutoff = live_cutoff && (threshold_response.drag_stopped()
+                        || (threshold_response.changed() && !threshold_response.is_pointer_button_down_on()));
+                    threshold_response.on_hover_text(if live_cutoff {
+                        "Only candidates at or above this CLIP percentage are checked against advanced filters. Changing this cutoff restarts a running advanced CLIP search."
+                    } else {
+                        "Applied when Search is pressed. OCR uses the fraction of query words matched."
+                    });
                 }
 
                 if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
@@ -384,12 +406,19 @@ impl ImageViewer {
                 }
 
                 ui.add_space(8.0);
-                if ui.button("Search").clicked() || enter_pressed {
-                    self.submit_semantic_search(ctx);
+                submit = ui.button("Search").clicked() || enter_pressed;
+                if self.advanced_clip.busy() && ui.button("Cancel").clicked() {
+                    self.invalidate_background_searches();
+                    self.pending_semantic_search_mode = None;
+                    self.semantic_status = "Advanced CLIP search cancelled.".into();
                 }
             });
-            if self.semantic_result_order != old_result_order {
-                let rows = self.take_semantic_results();
+            if self.semantic_result_order != old_result_order && !self.advanced_clip.busy() {
+                let rows = if advanced {
+                    Arc::clone(&self.semantic_results)
+                } else {
+                    self.take_semantic_results()
+                };
                 if rows.is_empty() {
                     self.cancel_semantic_date_sort();
                 } else {
@@ -427,9 +456,7 @@ impl ImageViewer {
                         self.semantic_folder.clear();
                     }
                 });
-                if folder_enter_pressed {
-                    self.submit_semantic_search(ctx);
-                }
+                submit |= folder_enter_pressed;
                 let scope_label = if self.semantic_folder.trim().is_empty() {
                     "Active scope: all indexed folders".to_string()
                 } else {
@@ -439,6 +466,14 @@ impl ImageViewer {
                 if !scope_has_db {
                     ui.weak("The selected scope is not inside a mapped database collection root.");
                 }
+            }
+            if advanced {
+                submit |= self.draw_advanced_search_inputs(ui);
+            }
+            if submit {
+                self.submit_semantic_search(ctx);
+            } else if apply_cutoff {
+                self.reapply_advanced_cutoff(ctx);
             }
             ui.add_space(8.0);
 
@@ -498,7 +533,8 @@ impl ImageViewer {
             ui.separator();
             ui.add_space(8.0);
 
-            if search_pending {
+            let show_live_results = advanced && self.semantic_mode == SearchMode::Clip && is_active_semantic_search;
+            if search_pending && !show_live_results {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add(egui::Spinner::new().size(36.0));
@@ -509,7 +545,10 @@ impl ImageViewer {
             } else {
                 // Cache only result indices. The visible rows below materialize their small
                 // GalleryItem values on demand instead of cloning every result each repaint.
-                let semantic_gallery_indices = if is_active_semantic_search {
+                let semantic_gallery_indices = if self.advanced_clip.busy() && show_live_results && !self.semantic_video_only {
+                    // The region worker already deduplicated the streamed rows.
+                    GalleryIndices::All(self.semantic_results.len())
+                } else if is_active_semantic_search {
                     GalleryIndices::Filtered(self.cached_semantic_gallery_indices())
                 } else {
                     GalleryIndices::All(0)
@@ -521,7 +560,9 @@ impl ImageViewer {
                     filtered_images.len()
                 };
 
-                if num_items == 0 {
+                if num_items == 0 && show_live_results && search_pending {
+                    // The status line is enough until the first verified match arrives.
+                } else if num_items == 0 {
                     ui.centered_and_justified(|ui| {
                         if self.grid_loading {
                             ui.weak("Scanning files, please wait...");

@@ -252,6 +252,7 @@ impl eframe::App for ImageViewer {
         let background_active = thumbnail_active
             + usize::from(self.db_loading)
             + usize::from(self.metadata_loading)
+            + usize::from(self.advanced_clip.busy())
             + usize::from(self.flat_refresh_in_flight)
             + usize::from(self.sift_running)
             + usize::from(self.sift_align_all_running)
@@ -1555,11 +1556,23 @@ impl ImageViewer {
     }
 
     fn poll_semantic_search(&mut self, ctx: &egui::Context) {
+        if let Some(updates) = self.advanced_clip.take_updates() {
+            if let Some(progress) = updates.progress {
+                self.semantic_status = progress;
+            }
+            if !updates.matches.is_empty() {
+                Arc::make_mut(&mut self.semantic_results).extend(updates.matches);
+                self.semantic_results_revision = self.semantic_results_revision.wrapping_add(1);
+                self.semantic_gallery_cache_key = None;
+            }
+        }
         let Some(rx) = self.semantic_search_rx.take() else {
             return;
         };
         match rx.try_recv() {
             Ok(Ok(payload)) => {
+                let was_advanced = self.advanced_clip.busy();
+                self.advanced_clip.finish();
                 if payload.generation != self.semantic_search_generation {
                     return;
                 }
@@ -1577,7 +1590,7 @@ impl ImageViewer {
                     }
                     source.score = 1.0;
                 }
-                let status = format!(
+                let mut status = format!(
                     "Found {} {} results at or above {:.0}% in {} ms across {} index entries within {}",
                     rows.len(),
                     source_label.as_deref().unwrap_or(&payload.display_label),
@@ -1586,6 +1599,10 @@ impl ImageViewer {
                     payload.indexed_items,
                     payload.folder_scope
                 );
+                if let Some(details) = payload.details {
+                    status.push_str(". ");
+                    status.push_str(&details);
+                }
                 let pinned = source.is_some();
                 if let Some(mut source) = source {
                     source.rank = 1;
@@ -1600,11 +1617,16 @@ impl ImageViewer {
                     self.semantic_status = status;
                 } else {
                     let rows = Arc::new(rows);
+                    if was_advanced {
+                        self.replace_semantic_results(Arc::clone(&rows));
+                        self.semantic_results_mode = Some(payload.mode);
+                    }
                     self.apply_semantic_result_order(rows, payload.mode, status, pinned, ctx);
                 }
                 ctx.request_repaint();
             }
             Ok(Err(error)) => {
+                self.advanced_clip.finish();
                 self.semantic_status = format!("Search failed: {error}");
                 ctx.request_repaint();
             }
@@ -1612,6 +1634,7 @@ impl ImageViewer {
                 self.semantic_search_rx = Some(rx);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.advanced_clip.finish();
                 self.semantic_status = "Search worker disconnected.".to_string();
             }
         }

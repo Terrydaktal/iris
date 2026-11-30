@@ -1,6 +1,6 @@
 use super::model::IndexedMediaInfo;
 use super::*;
-use chrono::{Local, LocalResult, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 
 #[derive(Clone, Copy)]
 struct CachedSemanticDate {
@@ -1162,13 +1162,141 @@ fn photo_taken_timestamp(path: &Path) -> Option<i64> {
         exif::Tag::DateTime,
     ]
     .into_iter()
-    .find_map(|tag| {
+    .filter_map(|tag| {
         let field = exif.get_field(tag, exif::In::PRIMARY)?;
         let exif::Value::Ascii(values) = &field.value else {
             return None;
         };
         parse_exif_datetime(values.first()?)
     })
+    .min()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MediaDateRange {
+    from: Option<NaiveDate>,
+    through: Option<NaiveDate>,
+}
+
+impl MediaDateRange {
+    pub(crate) fn parse(from: &str, through: &str) -> Result<Self> {
+        let parse = |text: &str, label| {
+            let text = text.trim();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                    .map(Some)
+                    .with_context(|| format!("Invalid {label} date. Use YYYY-MM-DD."))
+            }
+        };
+        let range = Self {
+            from: parse(from, "From")?,
+            through: parse(through, "Through")?,
+        };
+        if range
+            .from
+            .zip(range.through)
+            .is_some_and(|(from, through)| from > through)
+        {
+            bail!("The From date must be on or before the Through date.");
+        }
+        Ok(range)
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        self.from.is_some() || self.through.is_some()
+    }
+
+    pub(crate) fn matches(self, path: &Path, is_video: bool) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        let decide = |oldest: Option<NaiveDate>| {
+            let oldest = oldest?;
+            if self.from.is_some_and(|from| oldest < from) {
+                Some(false)
+            } else if self.from.is_none() && self.through.is_some_and(|through| oldest <= through) {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        let filename_date = media_filename_date(path);
+        if let Some(matches) = decide(filename_date) {
+            return matches;
+        }
+        let as_local_date = |seconds| {
+            DateTime::from_timestamp(seconds, 0).map(|time| time.with_timezone(&Local).date_naive())
+        };
+        let mut oldest = filename_date;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            oldest = oldest
+                .into_iter()
+                .chain(
+                    [metadata.modified(), metadata.created()]
+                        .into_iter()
+                        .filter_map(|time| {
+                            time.ok()
+                                .and_then(system_time_timestamp)
+                                .and_then(as_local_date)
+                        }),
+                )
+                .min();
+        }
+        if let Some(matches) = decide(oldest) {
+            return matches;
+        }
+        if !is_video {
+            oldest = oldest
+                .into_iter()
+                .chain(photo_taken_timestamp(path).and_then(as_local_date))
+                .min();
+        }
+        oldest.is_some_and(|date| {
+            self.from.is_none_or(|from| date >= from)
+                && self.through.is_none_or(|through| date <= through)
+        })
+    }
+}
+
+fn media_filename_date(path: &Path) -> Option<NaiveDate> {
+    let stem = path.file_stem()?.to_str()?;
+    let bytes = stem.as_bytes();
+    let mut oldest = None;
+    for (start, byte) in bytes.iter().enumerate() {
+        if !byte.is_ascii_digit() || (start > 0 && bytes[start - 1].is_ascii_digit()) {
+            continue;
+        }
+        let tail = &stem[start..];
+        let date = [
+            ("%Y-%m-%d", 10),
+            ("%d-%m-%Y", 10),
+            ("%Y_%m_%d", 10),
+            ("%Y.%m.%d", 10),
+            ("%Y%m%d", 8),
+        ]
+        .into_iter()
+        .find_map(|(format, width)| {
+            if tail.as_bytes().get(width).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            NaiveDate::parse_from_str(tail.get(..width)?, format)
+                .ok()
+                .filter(|date| (1800..=2199).contains(&date.year()))
+        });
+        let date = date.or_else(|| {
+            if tail.as_bytes().get(14).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            NaiveDateTime::parse_from_str(tail.get(..14)?, "%Y%m%d%H%M%S")
+                .ok()
+                .map(|time| time.date())
+                .filter(|date| (1800..=2199).contains(&date.year()))
+        });
+        oldest = oldest.into_iter().chain(date).min();
+    }
+    oldest
 }
 
 fn earlier_available_timestamp(modified: Option<i64>, taken: Option<i64>) -> Option<i64> {
@@ -1722,6 +1850,83 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod semantic_date_tests {
     use super::*;
+
+    #[test]
+    fn date_range_accepts_open_and_inclusive_bounds() -> Result<()> {
+        let named = Path::new("/nonexistent/20240909-camera.jpg");
+        assert!(MediaDateRange::parse("", "2024-09-09")?.matches(named, false));
+        assert!(MediaDateRange::parse("2024-09-09", "")?.matches(named, false));
+        assert!(MediaDateRange::parse("2024-09-09", "2024-09-09")?.matches(named, false));
+        assert!(!MediaDateRange::parse("2024-09-10", "")?.matches(named, false));
+        assert!(!MediaDateRange::parse("", "2024-09-08")?.matches(named, false));
+        assert!(
+            !MediaDateRange::parse("", "2024-09-09")?
+                .matches(Path::new("/nonexistent/2024-09-09/unknown.jpg"), false)
+        );
+        assert!(MediaDateRange::parse("2024-02-30", "").is_err());
+        assert!(MediaDateRange::parse("2024-01-02", "2024-01-01").is_err());
+        assert_eq!(
+            media_filename_date(Path::new("photo@09-09-2024_23-59-00.jpg")),
+            NaiveDate::from_ymd_opt(2024, 9, 9)
+        );
+        assert_eq!(
+            media_filename_date(Path::new("IMG_20240909235900.jpg")),
+            NaiveDate::from_ymd_opt(2024, 9, 9)
+        );
+        assert_eq!(media_filename_date(Path::new("12024090999999.jpg")), None);
+        Ok(())
+    }
+
+    #[test]
+    fn date_range_uses_earliest_exif_filename_or_filesystem_date() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("iris-date-range-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("IMG_20240101.tif");
+        let mut tiff = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
+        // IFD0 points to an Exif IFD with DateTimeOriginal and DateTimeDigitized.
+        for (tag, format, count, offset) in [
+            (0x8769_u16, 4_u16, 1_u32, 26_u32),
+            (0x9003, 2, 20, 56),
+            (0x9004, 2, 20, 76),
+        ] {
+            if tag == 0x8769 {
+                tiff.extend(1_u16.to_le_bytes());
+            } else if tag == 0x9003 {
+                tiff.extend(0_u32.to_le_bytes());
+                tiff.extend(2_u16.to_le_bytes());
+            }
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(format.to_le_bytes());
+            tiff.extend(count.to_le_bytes());
+            tiff.extend(offset.to_le_bytes());
+        }
+        tiff.extend(0_u32.to_le_bytes());
+        tiff.extend(b"2020:07:01 16:00:00\0");
+        tiff.extend(b"2019:07:01 16:00:00\0");
+        std::fs::write(&path, tiff)?;
+        let set_mtime = |value| -> Result<()> {
+            let datetime = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")?;
+            let modified = UNIX_EPOCH + Duration::from_secs(local_timestamp(datetime) as u64);
+            std::fs::File::open(&path)?
+                .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+            Ok(())
+        };
+        set_mtime("2025-01-01 12:00:00")?;
+        assert!(MediaDateRange::parse("2019-07-01", "2019-07-01")?.matches(&path, false));
+        assert!(!MediaDateRange::parse("2024-01-01", "")?.matches(&path, false));
+        assert!(MediaDateRange::parse("2024-01-01", "2024-01-01")?.matches(&path, true));
+        set_mtime("2018-07-01 23:59:59")?;
+        assert!(MediaDateRange::parse("2018-07-01", "2018-07-01")?.matches(&path, false));
+        assert!(!MediaDateRange::parse("2019-01-01", "")?.matches(&path, false));
+        Ok(())
+    }
 
     #[test]
     fn clip_search_returns_all_rows_passing_threshold() {
