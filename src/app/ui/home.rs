@@ -1,38 +1,70 @@
 use super::*;
 
-impl ImageViewer {
-    pub(crate) fn get_subdirectories(&self, path: &Path) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if p.is_dir() {
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if !name.starts_with('.') {
-                            dirs.push(p);
-                        }
+#[derive(Default)]
+pub(crate) struct HomeListing {
+    location: Option<Option<PathBuf>>,
+    items: Arc<[PathBuf]>,
+    rx: Option<Receiver<Vec<PathBuf>>>,
+}
+
+impl HomeListing {
+    fn for_location(&mut self, location: Option<PathBuf>, ctx: &egui::Context) -> Arc<[PathBuf]> {
+        if self.location.as_ref() != Some(&location) {
+            self.location = Some(location.clone());
+            self.items = Arc::from([]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.rx = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let items = match location {
+                    Some(path) => get_subdirectories(&path),
+                    None => get_system_disks(),
+                };
+                let _ = tx.send(items);
+                ctx.request_repaint();
+            });
+        }
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(items) => {
+                    self.items = Arc::from(items);
+                    self.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        Arc::clone(&self.items)
+    }
+}
+
+fn get_subdirectories(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if !name.starts_with('.') {
+                        dirs.push(p);
                     }
                 }
             }
         }
-        dirs.sort_by(|a, b| {
-            let a_name = a
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let b_name = b
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            a_name.cmp(&b_name)
-        });
-        dirs
     }
+    dirs.sort_by_cached_key(|path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    });
+    dirs
+}
 
+impl ImageViewer {
     pub(crate) fn show_home_page_view(&mut self, ctx: &egui::Context) {
         let current_dir_opt = self.home_current_dir.clone();
+        let listing = self.home_listing.for_location(current_dir_opt.clone(), ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut opened_folder = false;
@@ -133,34 +165,24 @@ impl ImageViewer {
                     ui.set_min_height(ui.available_height() - 6.0);
 
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        let mut items = Vec::new();
-                        let is_disk_level = current_dir_opt.is_none();
-
+                        let is_disk = current_dir_opt.is_none();
                         let db_roots = get_db_roots();
 
-                        if is_disk_level {
-                            for disk in get_system_disks() {
-                                items.push((disk, true));
-                            }
-                        } else {
-                            if let Some(ref current_dir) = current_dir_opt {
-                                for sub in self.get_subdirectories(current_dir) {
-                                    items.push((sub, false));
-                                }
-                            }
-                        }
-
-                        if items.is_empty() {
+                        if listing.is_empty() {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(40.0);
-                                ui.weak("This folder contains no subfolders.");
+                                ui.weak(if self.home_listing.rx.is_some() {
+                                    "Reading folders..."
+                                } else {
+                                    "This folder contains no subfolders."
+                                });
                                 ui.add_space(40.0);
                             });
                         } else {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0); // Dense desktop list spacing
 
-                                for (item_path, is_disk) in items {
+                                for item_path in listing.iter().cloned() {
                                     let name = if is_disk {
                                         if item_path == PathBuf::from("/") {
                                             "System Root (/)".to_string()

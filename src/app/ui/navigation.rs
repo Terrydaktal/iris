@@ -35,22 +35,25 @@ impl ImageViewer {
                 .to_path_buf()
         };
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
         self.recursive_rx = Some(rx);
         let diagnostics = self.diagnostics.clone();
+        let ctx = self.ctx_shared.lock().ok().and_then(|ctx| ctx.clone());
         let priority = Arc::clone(&self.thumbnail_loader.disk_priority);
 
         std::thread::spawn(move || {
             let task = diagnostics.task_guard("gallery_recursive_scan");
-            let start_dir_canon = start_dir.canonicalize().unwrap_or(start_dir);
-            let mut visited = std::collections::HashSet::new();
-            collect_images_recursive_cancelable(
-                &start_dir_canon,
+            super::super::media_scan::scan_gallery(
+                &start_dir,
                 &tx,
-                &mut visited,
                 &scan_token,
                 scan_generation,
                 &priority,
+                || {
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
+                },
             );
             task.complete();
         });

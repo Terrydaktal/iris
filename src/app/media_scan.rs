@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+#[cfg(test)]
+use std::sync::mpsc::{Receiver, TryRecvError};
 
+#[cfg(test)]
 pub(crate) fn drain_scan_batch(rx: &Receiver<PathBuf>, limit: usize) -> (Vec<PathBuf>, bool) {
     let mut paths = Vec::new();
     while paths.len() < limit {
@@ -37,6 +39,56 @@ pub(crate) fn apply_scan_batch(
             .enumerate()
             .filter_map(|(index, path)| super::paths::is_video_path(path).then_some(index))
             .collect();
+    }
+}
+
+pub(crate) enum ScanUpdate {
+    Paths(Vec<PathBuf>),
+    Complete(Vec<PathBuf>, Vec<usize>),
+}
+
+pub(crate) fn scan_gallery(
+    root: &Path,
+    tx: &std::sync::mpsc::SyncSender<ScanUpdate>,
+    token: &AtomicU64,
+    generation: u64,
+    priority: &PreviewPriority,
+    wake: impl Fn(),
+) {
+    let mut paths = Vec::new();
+    let mut batch = Vec::new();
+    let mut last_publish = std::time::Instant::now();
+    collect_images_recursive_cancelable(
+        root,
+        &mut |path| {
+            batch.push(path.clone());
+            paths.push(path);
+            if paths.len() == 1 || batch.len() >= 1024 || last_publish.elapsed().as_millis() >= 16 {
+                if tx
+                    .send(ScanUpdate::Paths(std::mem::take(&mut batch)))
+                    .is_err()
+                {
+                    return false;
+                }
+                last_publish = std::time::Instant::now();
+                wake();
+            }
+            true
+        },
+        &mut HashSet::new(),
+        token,
+        generation,
+        priority,
+    );
+    if token.load(Ordering::Relaxed) == generation {
+        paths.sort_unstable_by(|a, b| b.cmp(a));
+        let videos = paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| super::paths::is_video_path(path).then_some(i))
+            .collect();
+        let _ = tx.send(ScanUpdate::Complete(paths, videos));
+        wake();
     }
 }
 
@@ -75,7 +127,7 @@ pub(crate) fn is_supported_media_path(path: &Path) -> bool {
 
 pub(crate) fn collect_images_recursive_cancelable(
     dir: &Path,
-    tx: &Sender<PathBuf>,
+    on_file: &mut impl FnMut(PathBuf) -> bool,
     visited: &mut HashSet<PathBuf>,
     token: &AtomicU64,
     generation: u64,
@@ -106,12 +158,12 @@ pub(crate) fn collect_images_recursive_cancelable(
             let path = entry.path();
             if file_type.is_dir() {
                 collect_images_recursive_cancelable(
-                    &path, tx, visited, token, generation, priority,
+                    &path, on_file, visited, token, generation, priority,
                 );
             } else if file_type.is_file() {
                 // The directory is already canonical and symlinks are skipped.
                 // Do not perform a separate filesystem lookup for every file.
-                if is_supported_media_path(&path) && tx.send(path).is_err() {
+                if is_supported_media_path(&path) && !on_file(path) {
                     return;
                 }
             }
@@ -235,7 +287,7 @@ mod tests {
         let token = AtomicU64::new(1);
         collect_images_recursive_cancelable(
             &root,
-            &tx,
+            &mut |path| tx.send(path).is_ok(),
             &mut HashSet::new(),
             &token,
             1,
@@ -256,7 +308,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         collect_images_recursive_cancelable(
             Path::new("."),
-            &tx,
+            &mut |path| tx.send(path).is_ok(),
             &mut HashSet::new(),
             &AtomicU64::new(2),
             1,

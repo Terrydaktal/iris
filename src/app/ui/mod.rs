@@ -3,7 +3,7 @@ use super::*;
 mod core;
 mod face;
 mod gallery;
-mod home;
+pub(crate) mod home;
 mod lifecycle;
 mod media_assets;
 mod navigation;

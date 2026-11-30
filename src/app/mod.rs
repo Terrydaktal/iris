@@ -64,10 +64,7 @@ pub(crate) use hashing::{
     compute_face_details, compute_on_demand_embeddings, compute_sift_summary,
     run_sift_alignment_batch, run_sift_repair_for_files,
 };
-pub(crate) use media_scan::{
-    apply_scan_batch, collect_flat_images, collect_images_recursive_cancelable, drain_scan_batch,
-    is_supported_media_path,
-};
+pub(crate) use media_scan::{apply_scan_batch, collect_flat_images, is_supported_media_path};
 pub(crate) use metadata::{
     VideoMetadata, format_video_duration, load_video_metadata, load_video_thumbnail,
     run_metadata_worker,

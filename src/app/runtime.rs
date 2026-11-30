@@ -199,17 +199,31 @@ impl eframe::App for ImageViewer {
         }
 
         if let Some(rx) = &self.recursive_rx {
-            // Bound discovery work per frame so a fast producer cannot starve
-            // rendering while the rest of the directory is still being scanned.
-            let (new_images, disconnected) = drain_scan_batch(rx, 4096);
-            if !new_images.is_empty() || disconnected {
-                apply_scan_batch(
-                    &mut self.recursive_images,
-                    &mut self.recursive_video_indices,
-                    new_images,
-                    disconnected,
-                );
-                ctx.request_repaint();
+            use super::media_scan::ScanUpdate;
+            let mut disconnected = false;
+            for _ in 0..4 {
+                match rx.try_recv() {
+                    Ok(ScanUpdate::Paths(paths)) => {
+                        apply_scan_batch(
+                            &mut self.recursive_images,
+                            &mut self.recursive_video_indices,
+                            paths,
+                            false,
+                        );
+                        ctx.request_repaint();
+                    }
+                    Ok(ScanUpdate::Complete(paths, videos)) => {
+                        self.recursive_images = Arc::new(paths);
+                        self.recursive_video_indices = videos;
+                        disconnected = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
             }
             if disconnected {
                 self.grid_loading = false;

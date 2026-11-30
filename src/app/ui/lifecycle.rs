@@ -235,6 +235,7 @@ impl ImageViewer {
             pending_similarity_source: None,
             pending_similarity_label: None,
             show_home_page: start_on_home_page,
+            home_listing: Default::default(),
             home_current_dir: None,
             home_selected_dir: None,
             viewer_rotation_degrees: 0.0,
