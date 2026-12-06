@@ -111,45 +111,41 @@ mod search_drop_tests {
     }
 }
 
-#[derive(Default)]
-struct ViewerDragGesture {
-    export_attempted: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ViewerDrag {
+    Pan,
+    Export { left_window: bool },
 }
 
-impl ViewerDragGesture {
-    fn export_requested(&mut self, response: &eframe::egui::Response) -> bool {
-        use eframe::egui::{Event, PointerButton};
+fn viewer_drag(response: &eframe::egui::Response, exporting: bool) -> Option<ViewerDrag> {
+    use eframe::egui::{Event, PointerButton};
 
-        let (primary_down, shift_down, outside_window) = response.ctx.input(|input| {
-            let outside_window = input.pointer.latest_pos().map_or_else(
-                || {
-                    input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, Event::PointerGone))
-                },
-                |position| !input.viewport_rect().contains(position),
-            );
-            (
-                input.pointer.button_down(PointerButton::Primary),
-                input.modifiers.shift,
-                outside_window,
-            )
-        });
-        if !primary_down || response.drag_started_by(PointerButton::Primary) {
-            self.export_attempted = false;
-        }
-        if self.export_attempted || !response.dragged_by(PointerButton::Primary) {
-            return false;
-        }
+    if exporting || !response.dragged_by(PointerButton::Primary) {
+        return None;
+    }
 
-        // Keep panning inside the window; hand the held drag to the desktop on exit.
-        if outside_window || (shift_down && response.drag_started()) {
-            self.export_attempted = true;
-            true
-        } else {
-            false
-        }
+    let (outside_window, shift_down) = response.ctx.input(|input| {
+        let outside_window = input.pointer.latest_pos().map_or_else(
+            || {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::PointerGone))
+            },
+            |position| !input.viewport_rect().contains(position),
+        );
+        (outside_window, input.modifiers.shift)
+    });
+    if outside_window || (shift_down && response.drag_started()) {
+        // The compositor can consume the release. Retire the local pan at handoff.
+        response.ctx.stop_dragging();
+        Some(ViewerDrag::Export {
+            left_window: outside_window,
+        })
+    } else if !shift_down {
+        Some(ViewerDrag::Pan)
+    } else {
+        None
     }
 }
 
@@ -160,12 +156,10 @@ mod viewer_gesture_tests {
 
     fn frame(
         ctx: &egui::Context,
-        gesture: &mut ViewerDragGesture,
         events: Vec<egui::Event>,
         modifiers: egui::Modifiers,
-    ) -> (bool, bool) {
-        let mut requested = false;
-        let mut dragging = false;
+    ) -> Option<ViewerDrag> {
+        let mut action = None;
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -188,12 +182,11 @@ mod viewer_gesture_tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let (_, response) =
                         ui.allocate_at_least(ui.available_size(), egui::Sense::click_and_drag());
-                    dragging |= response.dragged_by(egui::PointerButton::Primary);
-                    requested |= gesture.export_requested(&response);
+                    action = viewer_drag(&response, false).or(action.take());
                 });
             },
         );
-        (requested, dragging)
+        action
     }
 
     fn button(pressed: bool, button: egui::PointerButton) -> egui::Event {
@@ -206,15 +199,13 @@ mod viewer_gesture_tests {
     }
 
     #[test]
-    fn main_viewer_drag_pans_inside_then_exports_once_outside_and_can_be_repeated() {
+    fn main_viewer_does_not_resume_panning_after_export_without_a_new_press() {
         let ctx = egui::Context::default();
-        let mut gesture = ViewerDragGesture::default();
         let modifiers = egui::Modifiers::NONE;
-        frame(&ctx, &mut gesture, Vec::new(), modifiers);
+        frame(&ctx, Vec::new(), modifiers);
         for _ in 0..2 {
             frame(
                 &ctx,
-                &mut gesture,
                 vec![button(true, egui::PointerButton::Primary)],
                 modifiers,
             );
@@ -224,79 +215,53 @@ mod viewer_gesture_tests {
                 egui::pos2(200.0, 10.0),  // Toolbar is still inside the app.
             ] {
                 assert_eq!(
-                    frame(
-                        &ctx,
-                        &mut gesture,
-                        vec![egui::Event::PointerMoved(position)],
-                        modifiers,
-                    ),
-                    (false, true),
+                    frame(&ctx, vec![egui::Event::PointerMoved(position)], modifiers,),
+                    Some(ViewerDrag::Pan),
                 );
             }
-            assert!(
+            assert_eq!(
                 frame(
                     &ctx,
-                    &mut gesture,
                     vec![egui::Event::PointerMoved(egui::pos2(650.0, 130.0))],
                     modifiers,
-                )
-                .0
+                ),
+                Some(ViewerDrag::Export { left_window: true }),
             );
-            assert!(
-                !frame(
-                    &ctx,
-                    &mut gesture,
-                    vec![egui::Event::PointerMoved(egui::pos2(670.0, 130.0))],
-                    modifiers,
-                )
-                .0
-            );
-            frame(
-                &ctx,
-                &mut gesture,
-                vec![button(false, egui::PointerButton::Primary)],
-                modifiers,
-            );
+            // Wayland can return control to the viewer without forwarding a release.
+            for x in [670.0, 300.0, 280.0, 650.0] {
+                assert_eq!(
+                    frame(
+                        &ctx,
+                        vec![egui::Event::PointerMoved(egui::pos2(x, 130.0))],
+                        modifiers
+                    ),
+                    None,
+                );
+            }
         }
     }
 
     #[test]
     fn window_exit_without_pointer_coordinates_still_exports_a_held_viewer_drag() {
         let ctx = egui::Context::default();
-        let mut gesture = ViewerDragGesture::default();
         let modifiers = egui::Modifiers::NONE;
-        frame(&ctx, &mut gesture, Vec::new(), modifiers);
-        assert!(
-            !frame(
-                &ctx,
-                &mut gesture,
-                vec![egui::Event::PointerGone],
-                modifiers,
-            )
-            .0
-        );
+        frame(&ctx, Vec::new(), modifiers);
+        assert_eq!(frame(&ctx, vec![egui::Event::PointerGone], modifiers), None);
         frame(
             &ctx,
-            &mut gesture,
             vec![button(true, egui::PointerButton::Primary)],
             modifiers,
         );
         frame(
             &ctx,
-            &mut gesture,
             vec![egui::Event::PointerMoved(egui::pos2(220.0, 140.0))],
             modifiers,
         );
-        assert!(
-            frame(
-                &ctx,
-                &mut gesture,
-                vec![egui::Event::PointerGone],
-                modifiers,
-            )
-            .0
+        assert_eq!(
+            frame(&ctx, vec![egui::Event::PointerGone], modifiers),
+            Some(ViewerDrag::Export { left_window: true }),
         );
-        assert!(!frame(&ctx, &mut gesture, Vec::new(), modifiers).0);
+        assert_eq!(frame(&ctx, Vec::new(), modifiers), None);
     }
 
     #[test]
@@ -308,33 +273,28 @@ mod viewer_gesture_tests {
             egui::PointerButton::Extra2,
         ] {
             let ctx = egui::Context::default();
-            let mut gesture = ViewerDragGesture::default();
             let modifiers = egui::Modifiers::SHIFT;
-            frame(&ctx, &mut gesture, Vec::new(), modifiers);
-            assert!(
-                !frame(
-                    &ctx,
-                    &mut gesture,
-                    vec![button(true, button_kind)],
-                    modifiers,
-                )
-                .0
+            frame(&ctx, Vec::new(), modifiers);
+            assert_eq!(
+                frame(&ctx, vec![button(true, button_kind)], modifiers),
+                None,
             );
             let requested = frame(
                 &ctx,
-                &mut gesture,
                 vec![egui::Event::PointerMoved(egui::pos2(220.0, 140.0))],
                 modifiers,
-            )
-            .0;
-            assert_eq!(requested, button_kind == egui::PointerButton::Primary);
+            );
+            assert_eq!(
+                requested,
+                (button_kind == egui::PointerButton::Primary)
+                    .then_some(ViewerDrag::Export { left_window: false })
+            );
         }
     }
 }
 
 pub(crate) struct DesktopIntegration {
     ctx: eframe::egui::Context,
-    viewer_gesture: ViewerDragGesture,
     #[cfg(target_os = "linux")]
     wayland: Option<native_loop::WaylandHandle>,
 }
@@ -357,7 +317,6 @@ impl DesktopIntegration {
     fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
         Self {
             ctx: creation_context.egui_ctx.clone(),
-            viewer_gesture: ViewerDragGesture::default(),
             #[cfg(target_os = "linux")]
             wayland: None,
         }
@@ -413,7 +372,7 @@ impl DesktopIntegration {
         take_window_search_drop(&response.ctx)
     }
 
-    pub(crate) fn start(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn start_file_drag(&mut self, path: &Path) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = self.wayland.as_mut() {
             return wayland.borrow_mut().start(path);
@@ -447,9 +406,8 @@ impl DesktopIntegration {
         false
     }
 
-    pub(crate) fn viewer_export_requested(&mut self, response: &eframe::egui::Response) -> bool {
-        let requested = self.viewer_gesture.export_requested(response);
-        requested && !self.is_active()
+    pub(crate) fn viewer_drag(&self, response: &eframe::egui::Response) -> Option<ViewerDrag> {
+        viewer_drag(response, self.is_active())
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -519,9 +477,33 @@ mod wayland {
         pointer_surface: Option<WlSurface>,
         press_surface: Option<WlSurface>,
         press_serial: Option<u32>,
-        source: Option<WlDataSource>,
+        outbound: Option<OutboundFileDrag>,
+    }
+
+    struct OutboundFileDrag {
+        source: WlDataSource,
         payload: Vec<u8>,
-        active: bool,
+        target: DragReturn,
+    }
+
+    #[derive(Default)]
+    struct DragReturn {
+        left_origin: bool,
+    }
+
+    impl DragReturn {
+        fn enter(&mut self, own_window: bool) -> bool {
+            if own_window {
+                self.left_origin
+            } else {
+                self.leave();
+                false
+            }
+        }
+
+        fn leave(&mut self) {
+            self.left_origin = true;
+        }
     }
 
     struct PendingLaunch {
@@ -660,7 +642,7 @@ mod wayland {
 
         pub(super) fn start(&mut self, path: &Path) -> Result<(), String> {
             self.poll()?;
-            if self.state.active {
+            if self.is_active() {
                 return Ok(());
             }
 
@@ -693,19 +675,23 @@ mod wayland {
                 source.set_actions(DndAction::Copy);
             }
 
-            self.state.payload = path_to_uri_list(&path).into_bytes();
-            self.state.source = Some(source.clone());
-            self.state.active = true;
+            self.state.outbound = Some(OutboundFileDrag {
+                source: source.clone(),
+                payload: path_to_uri_list(&path).into_bytes(),
+                target: DragReturn::default(),
+            });
+            self.state.press_surface = None;
+            self.state.press_serial = None;
             data_device.start_drag(Some(&source), &origin, None, serial);
             if let Err(error) = self.connection.flush() {
-                self.state.finish_drag(&source);
+                self.state.finish_drag();
                 return Err(format!("failed to start Wayland file drag: {error}"));
             }
             Ok(())
         }
 
         pub(super) fn is_active(&self) -> bool {
-            self.state.active
+            self.state.outbound.is_some()
         }
     }
 
@@ -718,13 +704,10 @@ mod wayland {
             }
         }
 
-        fn finish_drag(&mut self, source: &WlDataSource) {
-            source.destroy();
-            self.source = None;
-            self.payload.clear();
-            self.active = false;
-            self.press_surface = None;
-            self.press_serial = None;
+        fn finish_drag(&mut self) {
+            if let Some(drag) = self.outbound.take() {
+                drag.source.destroy();
+            }
         }
     }
 
@@ -824,7 +807,7 @@ mod wayland {
                             state.press_serial = Some(serial);
                             state.press_surface = state.pointer_surface.clone();
                         }
-                        WEnum::Value(wl_pointer::ButtonState::Released) if !state.active => {
+                        WEnum::Value(wl_pointer::ButtonState::Released) => {
                             state.press_serial = None;
                             state.press_surface = None;
                         }
@@ -907,14 +890,27 @@ mod wayland {
                     y,
                     id: Some(offer),
                 } => {
-                    if surface.id().as_ptr() as usize == state.window_surface {
+                    let own_window = surface.id().as_ptr() as usize == state.window_surface;
+                    if let Some(drag) = &mut state.outbound {
+                        state.incoming.ignore_offer(offer);
+                        if drag.target.enter(own_window) {
+                            state.finish_drag();
+                        }
+                    } else if own_window {
                         state.incoming.enter(offer, serial, x, y);
                     } else {
                         state.incoming.ignore_offer(offer);
                     }
                 }
                 wl_data_device::Event::Motion { x, y, .. } => state.incoming.motion(x, y),
-                wl_data_device::Event::Leave => state.incoming.leave(),
+                wl_data_device::Event::Leave => {
+                    // The compositor can enter the origin at startup. Wait until it
+                    // reports departure before cancelling on return.
+                    if let Some(drag) = &mut state.outbound {
+                        drag.target.leave();
+                    }
+                    state.incoming.leave();
+                }
                 wl_data_device::Event::Drop => state.incoming.drop_file(),
                 wl_data_device::Event::Selection { id: Some(offer) } => {
                     state.incoming.ignore_offer(offer);
@@ -946,12 +942,19 @@ mod wayland {
             _connection: &Connection,
             _qh: &QueueHandle<Self>,
         ) {
+            let Some(drag) = state
+                .outbound
+                .as_ref()
+                .filter(|drag| &drag.source == source)
+            else {
+                return;
+            };
             match event {
                 wl_data_source::Event::Send { mime_type, fd } if mime_type == URI_LIST_MIME => {
-                    write_payload(fd, &state.payload);
+                    write_payload(fd, &drag.payload);
                 }
                 wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
-                    state.finish_drag(source);
+                    state.finish_drag();
                 }
                 _ => {}
             }
@@ -982,6 +985,21 @@ mod wayland {
     mod tests {
         use super::*;
         use std::path::PathBuf;
+
+        #[test]
+        fn startup_enter_keeps_file_drag_live_until_it_leaves_and_returns() {
+            let mut target = DragReturn::default();
+            assert!(!target.enter(true));
+            target.leave();
+            assert!(target.enter(true));
+        }
+
+        #[test]
+        fn entering_another_surface_does_not_cancel_the_drag() {
+            let mut target = DragReturn::default();
+            assert!(!target.enter(false));
+            assert!(target.enter(true));
+        }
 
         #[test]
         fn file_drag_uri_list_escapes_reserved_path_bytes() {

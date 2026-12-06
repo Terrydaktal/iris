@@ -1,3 +1,4 @@
+use super::desktop::ViewerDrag;
 use super::*;
 
 fn visible_duplicate_row(
@@ -1090,22 +1091,23 @@ impl eframe::App for ImageViewer {
                     let (rect, response) =
                         ui.allocate_at_least(ui.available_size(), egui::Sense::click_and_drag());
                     let mut view_changed = false;
-                    let primary_button_down =
-                        ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
                     let shift_down = ui.input(|i| i.modifiers.shift);
-                    if self.desktop.viewer_export_requested(&response) {
-                        let actual_path = self.resolve_actual_path(&path);
-                        if let Err(error) = self.desktop.start(&actual_path) {
-                            self.semantic_status = format!("File drag failed: {error}");
+                    match self.desktop.viewer_drag(&response) {
+                        Some(ViewerDrag::Export { left_window }) => {
+                            if left_window {
+                                self.offset = egui::Vec2::ZERO;
+                                view_changed = true;
+                            }
+                            let actual_path = self.resolve_actual_path(&path);
+                            if let Err(error) = self.desktop.start_file_drag(&actual_path) {
+                                self.semantic_status = format!("File drag failed: {error}");
+                            }
                         }
-                    }
-                    if response.dragged()
-                        && primary_button_down
-                        && !shift_down
-                        && !self.desktop.is_active()
-                    {
-                        self.offset += response.drag_delta();
-                        view_changed = true;
+                        Some(ViewerDrag::Pan) => {
+                            self.offset += response.drag_delta();
+                            view_changed = true;
+                        }
+                        None => {}
                     }
 
                     // Middle click to recentre and fit
