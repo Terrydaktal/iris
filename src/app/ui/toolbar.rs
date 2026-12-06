@@ -7,7 +7,6 @@ enum ToolbarAction {
     ComparePaths,
     Gallery,
     Layout,
-    Sampling(ViewerSampling),
     SyncView(bool),
     Align,
     ExitCompare,
@@ -21,12 +20,10 @@ struct ComparisonControls<'a> {
 }
 
 struct ToolbarInfo<'a> {
-    filename: &'a str,
     details: &'a str,
     position: &'a str,
     gallery: bool,
     layout: bool,
-    sampling: Option<ViewerSampling>,
     comparison: Option<ComparisonControls<'a>>,
 }
 
@@ -40,8 +37,6 @@ enum ComparisonPlacement {
 struct ToolbarLayout {
     gallery: bool,
     layout: bool,
-    sampling: bool,
-    sampling_width: f32,
     comparison: ComparisonPlacement,
 }
 
@@ -65,9 +60,13 @@ fn button_width(ui: &egui::Ui, text: &str) -> f32 {
 impl ToolbarLayout {
     fn for_ui(ui: &egui::Ui, info: &ToolbarInfo<'_>) -> Self {
         let gap = ui.spacing().item_spacing.x;
-        let title_width = 72.0 + text_width(ui, info.position, egui::TextStyle::Body) + gap;
+        let position_width = if info.position.is_empty() {
+            0.0
+        } else {
+            text_width(ui, info.position, egui::TextStyle::Body) + 8.0
+        };
         let mut remaining =
-            (ui.available_width() - button_width(ui, "File") - gap - title_width).max(0.0);
+            (ui.available_width() - button_width(ui, "File") - gap - position_width).max(0.0);
         let mut fits = |width: f32| {
             if remaining >= width + gap {
                 remaining -= width + gap;
@@ -76,11 +75,8 @@ impl ToolbarLayout {
                 false
             }
         };
-        let sampling_width =
-            button_width(ui, "Pixel Sharp") + ui.spacing().icon_width + ui.spacing().icon_spacing;
         let gallery = fits(button_width(ui, "Gallery"));
         let layout = fits(button_width(ui, "Layout"));
-        let sampling = info.sampling.is_some() && fits(sampling_width);
         let comparison = if let Some(comparison) = &info.comparison {
             let inline_width = button_width(ui, "Sync View")
                 + button_width(ui, comparison.align_label)
@@ -99,23 +95,14 @@ impl ToolbarLayout {
         Self {
             gallery,
             layout,
-            sampling,
-            sampling_width,
             comparison,
         }
     }
 }
 
-fn sampling_menu(ui: &mut egui::Ui, sampling: ViewerSampling, action: &mut Option<ToolbarAction>) {
-    for (mode, label) in [
-        (ViewerSampling::Smooth, "Smooth"),
-        (ViewerSampling::PixelSharp, "Pixel Sharp"),
-    ] {
-        if ui.selectable_label(sampling == mode, label).clicked() {
-            *action = Some(ToolbarAction::Sampling(mode));
-            ui.close();
-        }
-    }
+fn toggle_label(label: &'static str, active: bool) -> egui::RichText {
+    let label = egui::RichText::new(label);
+    if active { label.underline() } else { label }
 }
 
 fn comparison_controls(
@@ -124,7 +111,7 @@ fn comparison_controls(
     action: &mut Option<ToolbarAction>,
 ) {
     if ui
-        .add(egui::Button::new("Sync View").selected(comparison.sync))
+        .button(toggle_label("Sync View", comparison.sync))
         .on_hover_text("Share the current zoom and pan position across comparison images.")
         .clicked()
     {
@@ -151,7 +138,7 @@ fn comparison_controls(
 
 fn gallery_control(ui: &mut egui::Ui, active: bool, action: &mut Option<ToolbarAction>) {
     if ui
-        .add(egui::Button::new("Gallery").selected(active))
+        .button(toggle_label("Gallery", active))
         .on_hover_text("Show or hide the gallery (G)")
         .clicked()
     {
@@ -161,7 +148,7 @@ fn gallery_control(ui: &mut egui::Ui, active: bool, action: &mut Option<ToolbarA
 
 fn layout_control(ui: &mut egui::Ui, active: bool, action: &mut Option<ToolbarAction>) {
     if ui
-        .add(egui::Button::new("Layout").selected(active))
+        .button(toggle_label("Layout", active))
         .on_hover_text("Show or hide the layout sidebar (E)")
         .clicked()
     {
@@ -188,20 +175,13 @@ fn file_menu(
             ui.close();
         }
     }
-    if !layout.gallery || !layout.layout || (!layout.sampling && info.sampling.is_some()) {
+    if !layout.gallery || !layout.layout {
         ui.separator();
         if !layout.gallery {
             gallery_control(ui, info.gallery, action);
         }
         if !layout.layout {
             layout_control(ui, info.layout, action);
-        }
-        if !layout.sampling
-            && let Some(sampling) = info.sampling
-        {
-            ui.separator();
-            ui.weak("Image Smoothing");
-            sampling_menu(ui, sampling, action);
         }
     }
     if layout.comparison == ComparisonPlacement::File
@@ -217,78 +197,101 @@ fn file_menu(
     }
 }
 
-fn filename_label(ui: &mut egui::Ui, info: &ToolbarInfo<'_>) {
-    let available = ui.available_size_before_wrap();
-    if available.x <= 0.0 {
+fn position_label(ui: &mut egui::Ui, info: &ToolbarInfo<'_>) {
+    let width = text_width(ui, info.position, egui::TextStyle::Body);
+    if width == 0.0 || ui.available_width() < width {
         return;
     }
-    let (mut filename_rect, _) = ui.allocate_exact_size(
-        egui::vec2(available.x, ui.spacing().interact_size.y),
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
         egui::Sense::hover(),
     );
-    let position_width = text_width(ui, info.position, egui::TextStyle::Body);
-    if !info.position.is_empty() && filename_rect.width() > position_width + 32.0 {
-        let position_rect = egui::Rect::from_min_max(
-            egui::pos2(filename_rect.max.x - position_width, filename_rect.min.y),
-            filename_rect.max,
-        );
-        filename_rect.max.x = position_rect.min.x - ui.spacing().item_spacing.x;
-        ui.put(
-            position_rect,
-            egui::Label::new(info.position)
-                .truncate()
-                .show_tooltip_when_elided(false),
-        )
-        .on_hover_text(info.details);
-    }
     ui.put(
-        filename_rect,
-        egui::Label::new(info.filename)
-            .truncate()
-            .show_tooltip_when_elided(false)
-            .halign(egui::Align::Min),
+        egui::Rect::from_min_max(egui::pos2(rect.right() - width, rect.top()), rect.max),
+        egui::Label::new(info.position).truncate(),
     )
     .on_hover_text(info.details);
 }
 
+fn toolbar_panel(ctx: &egui::Context) -> egui::TopBottomPanel {
+    let style = ctx.style();
+    let mut frame = egui::Frame::side_top_panel(&style).inner_margin(egui::Margin::symmetric(4, 0));
+    if style.visuals.dark_mode {
+        frame = frame.fill(egui::Color32::from_rgb(39, 42, 46));
+    }
+    egui::TopBottomPanel::top("top_bar")
+        .exact_height(IMAGE_VIEWER_TOP_BAR_HEIGHT)
+        .show_separator_line(false)
+        .frame(frame)
+}
+
+fn toolbar_style(style: &mut egui::Style) {
+    style.wrap_mode = Some(egui::TextWrapMode::Truncate);
+    style.spacing.button_padding = egui::vec2(8.0, 0.0);
+    style.spacing.interact_size.y = IMAGE_VIEWER_TOP_BAR_HEIGHT;
+    style.spacing.item_spacing.x = 2.0;
+
+    let highlight = if style.visuals.dark_mode {
+        egui::Color32::from_rgb(30, 101, 146)
+    } else {
+        egui::Color32::from_rgb(183, 219, 242)
+    };
+    let widgets = &mut style.visuals.widgets;
+    widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    for visuals in [&mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+        visuals.weak_bg_fill = highlight;
+    }
+    for visuals in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        visuals.bg_stroke = egui::Stroke::NONE;
+        visuals.corner_radius = egui::CornerRadius::ZERO;
+        visuals.expansion = 0.0;
+    }
+}
+
+fn toolbar_menu(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let id = ui.make_persistent_id(label);
+    let mut button = egui::Button::new(label);
+    if egui::Popup::is_id_open(ui.ctx(), id) {
+        button = button.fill(ui.visuals().widgets.open.weak_bg_fill);
+    }
+    let response = ui.add(button);
+    egui::Popup::menu(&response).id(id).show(contents);
+    response
+}
+
 fn toolbar_contents(ui: &mut egui::Ui, info: &ToolbarInfo<'_>) -> Option<ToolbarAction> {
     let mut action = None;
-    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    toolbar_style(ui.style_mut());
     ui.horizontal(|ui| {
-        // Budget controls first. Only the filename may consume the remaining width.
         let layout = ToolbarLayout::for_ui(ui, info);
-        ui.menu_button("File", |ui| file_menu(ui, info, &layout, &mut action));
+        toolbar_menu(ui, "File", |ui| file_menu(ui, info, &layout, &mut action));
         if layout.gallery {
             gallery_control(ui, info.gallery, &mut action);
         }
         if layout.layout {
             layout_control(ui, info.layout, &mut action);
         }
-        if layout.sampling
-            && let Some(sampling) = info.sampling
-        {
-            egui::ComboBox::from_id_salt("viewer_smoothing")
-                .width(layout.sampling_width)
-                .selected_text(match sampling {
-                    ViewerSampling::Smooth => "Smooth",
-                    ViewerSampling::PixelSharp => "Pixel Sharp",
-                })
-                .show_ui(ui, |ui| sampling_menu(ui, sampling, &mut action))
-                .response
-                .on_hover_text("Image smoothing: smooth edges or distinct enlarged pixels.");
-        }
         if let Some(comparison) = &info.comparison {
             match layout.comparison {
                 ComparisonPlacement::Inline => comparison_controls(ui, comparison, &mut action),
                 ComparisonPlacement::More => {
-                    ui.menu_button("More", |ui| {
+                    toolbar_menu(ui, "More", |ui| {
                         comparison_controls(ui, comparison, &mut action);
                         if !comparison.status.is_empty() {
                             ui.separator();
                             ui.add(egui::Label::new(comparison.status).wrap());
                         }
                     })
-                    .response
                     .on_hover_text(if comparison.status.is_empty() {
                         "Comparison actions"
                     } else {
@@ -298,12 +301,32 @@ fn toolbar_contents(ui: &mut egui::Ui, info: &ToolbarInfo<'_>) -> Option<Toolbar
                 ComparisonPlacement::File => {}
             }
         }
-        filename_label(ui, info);
+        position_label(ui, info);
     });
     action
 }
 
 impl ImageViewer {
+    pub(crate) fn set_media_window_title(ctx: &egui::Context, filename: &str) {
+        let changed = ctx.data_mut(|data| {
+            let previous =
+                data.get_temp_mut_or_default::<String>(egui::Id::new("window_media_title"));
+            if previous.as_str() == filename {
+                return false;
+            }
+            filename.clone_into(previous);
+            true
+        });
+        if changed {
+            let title = if filename.is_empty() {
+                "Iris".to_owned()
+            } else {
+                format!("{filename} - Iris")
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
     pub(crate) fn show_top_bar(&mut self, ctx: &egui::Context) {
         let (filename, mut details) = if let Some(path) = self.images.get(self.current_index) {
             let db_name = self.resolve_db_filename(path);
@@ -322,8 +345,9 @@ impl ImageViewer {
                 ),
             )
         } else {
-            ("No image loaded".to_string(), String::new())
+            (String::new(), String::new())
         };
+        Self::set_media_window_title(ctx, &filename);
         let position = if self.images.get(self.current_index).is_some() {
             let (index, count) = if let Some(indices) = &self.gallery_navigation_indices {
                 (self.gallery_navigation_position + 1, indices.len())
@@ -363,18 +387,14 @@ impl ImageViewer {
             }
         }
         let info = ToolbarInfo {
-            filename: &filename,
             details: &details,
             position: &position,
             gallery: self.show_grid,
             layout: (self.show_exif || self.side_panel_open_pending)
                 && self.side_panel_mode == SidePanelMode::Layout,
-            sampling: (!self.show_grid && self.image_editor.is_none())
-                .then_some(self.viewer_sampling),
             comparison,
         };
-        let action = egui::TopBottomPanel::top("top_bar")
-            .exact_height(IMAGE_VIEWER_TOP_BAR_HEIGHT)
+        let action = toolbar_panel(ctx)
             .show(ctx, |ui| toolbar_contents(ui, &info))
             .inner;
         match action {
@@ -394,7 +414,6 @@ impl ImageViewer {
                 }
             }
             Some(ToolbarAction::Layout) => self.toggle_layout_side_panel(ctx),
-            Some(ToolbarAction::Sampling(sampling)) => self.set_viewer_sampling(sampling, ctx),
             Some(ToolbarAction::SyncView(sync)) => {
                 self.comparison_sync_view = sync;
                 if sync {
@@ -418,17 +437,15 @@ mod tests {
 
     fn fixture(comparison: bool) -> ToolbarInfo<'static> {
         ToolbarInfo {
-            filename: "a_very_long_screenshot_filename_that_must_not_push_controls_outside_the_window_or_overlap_any_buttons_even_when_comparing_several_images_at_once.png",
             details: "/media/library/screenshots/example.png\n1280x10235 | 744 KiB",
             position: if comparison { "Compare 2/6" } else { "(1/500000)" },
             gallery: false,
             layout: true,
-            sampling: Some(ViewerSampling::Smooth),
             comparison: comparison.then_some(ComparisonControls {
                 sync: false,
                 can_align: true,
                 align_label: "SIFT Re-align",
-                status: "Alignment complete. This deliberately long status belongs in the tooltip or menu, not in the toolbar where it would displace the file name and other controls.",
+            status: "Alignment complete. This deliberately long status belongs in the tooltip or menu, not in the toolbar where it would displace other controls.",
             }),
         }
     }
@@ -450,9 +467,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                let response = egui::TopBottomPanel::top("top_bar")
-                    .exact_height(IMAGE_VIEWER_TOP_BAR_HEIGHT)
-                    .show(ctx, |ui| toolbar_contents(ui, info));
+                let response = toolbar_panel(ctx).show(ctx, |ui| toolbar_contents(ui, info));
                 assert_eq!(response.response.rect.height(), IMAGE_VIEWER_TOP_BAR_HEIGHT);
                 if response.inner.is_some() {
                     action = response.inner;
@@ -530,18 +545,37 @@ mod tests {
     }
 
     #[test]
+    fn native_title_updates_only_when_the_displayed_file_changes() {
+        let ctx = egui::Context::default();
+        for (filename, expected) in [
+            ("first.png", Some("first.png - Iris")),
+            ("first.png", None),
+            ("second.jpg", Some("second.jpg - Iris")),
+            ("", Some("Iris")),
+        ] {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                ImageViewer::set_media_window_title(ctx, filename);
+            });
+            let titles: Vec<_> = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::ViewportCommand::Title(title) => Some(title.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(titles, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn toolbar_keeps_one_row_and_never_overlaps_text_at_narrow_widths() {
         for width in [80.0, 150.0, 220.0, 320.0, 480.0, 600.0, 900.0, 1400.0] {
             for comparison in [false, true] {
-                for sampling in [
-                    None,
-                    Some(ViewerSampling::Smooth),
-                    Some(ViewerSampling::PixelSharp),
-                ] {
+                for gallery in [false, true] {
                     let ctx = egui::Context::default();
                     let mut info = fixture(comparison);
-                    info.sampling = sampling;
-                    info.gallery = sampling.is_none();
+                    info.gallery = gallery;
                     let (output, action) = frame(&ctx, width, &info, Vec::new());
                     assert!(action.is_none());
                     let texts = text_shapes(&output);
@@ -566,23 +600,13 @@ mod tests {
                             );
                         }
                     }
-                    assert!(
-                        texts
-                            .iter()
-                            .any(|text| text.galley.job.text == info.filename),
-                        "Filename missing at width {width}"
-                    );
-                    if width <= 900.0 {
+                    if width >= 150.0 {
                         assert!(
                             texts
                                 .iter()
-                                .any(|text| text.galley.job.text == info.filename
-                                    && text.galley.elided),
-                            "Missing truncated filename at width {width}, comparison={comparison}: {:?}",
-                            texts
-                                .iter()
-                                .map(|text| (&text.galley.job.text, text.galley.elided))
-                                .collect::<Vec<_>>()
+                                .any(|text| text.galley.job.text == info.position
+                                    && !text.galley.elided),
+                            "Missing position at width {width}"
                         );
                     }
                 }
@@ -601,10 +625,10 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             let info = fixture(false);
-            let (output, _) = frame(&ctx, 180.0, &info, Vec::new());
-            let _ = click_text(&ctx, 180.0, &info, &output, "File");
-            let (output, _) = frame(&ctx, 180.0, &info, Vec::new());
-            let (_, action) = click_text(&ctx, 180.0, &info, &output, label);
+            let (output, _) = frame(&ctx, 120.0, &info, Vec::new());
+            let _ = click_text(&ctx, 120.0, &info, &output, "File");
+            let (output, _) = frame(&ctx, 120.0, &info, Vec::new());
+            let (_, action) = click_text(&ctx, 120.0, &info, &output, label);
             assert!(
                 matches!(
                     (label, action),
@@ -620,35 +644,34 @@ mod tests {
     }
 
     #[test]
-    fn smoothing_dropdown_and_narrow_window_menu_switch_to_pixel_sharp() {
+    fn smoothing_controls_are_not_in_the_toolbar_or_file_menu() {
         for width in [180.0, 900.0] {
             let ctx = egui::Context::default();
             let info = fixture(false);
-            let (mut output, _) = frame(&ctx, width, &info, Vec::new());
-            if width == 180.0 {
-                let _ = click_text(&ctx, width, &info, &output, "File");
-            } else {
-                let _ = click_text(&ctx, width, &info, &output, "Smooth");
+            let (toolbar, _) = frame(&ctx, width, &info, Vec::new());
+            let _ = click_text(&ctx, width, &info, &toolbar, "File");
+            let (file_menu, _) = frame(&ctx, width, &info, Vec::new());
+            for output in [&toolbar, &file_menu] {
+                assert!(text_shapes(output).into_iter().all(|text| {
+                    !matches!(
+                        text.galley.job.text.as_str(),
+                        "Smooth" | "Pixel Sharp" | "Image Smoothing"
+                    )
+                }));
             }
-            (output, _) = frame(&ctx, width, &info, Vec::new());
-            let (_, action) = click_text(&ctx, width, &info, &output, "Pixel Sharp");
-            assert!(matches!(
-                action,
-                Some(ToolbarAction::Sampling(ViewerSampling::PixelSharp))
-            ));
         }
     }
 
     #[test]
     fn comparison_actions_remain_available_inline_and_in_overflow_menus() {
-        for width in [180.0, 600.0, 1400.0] {
+        for width in [120.0, 320.0, 1400.0] {
             let ctx = egui::Context::default();
             let info = fixture(true);
             let (mut output, _) = frame(&ctx, width, &info, Vec::new());
-            if width == 180.0 {
+            if width == 120.0 {
                 let _ = click_text(&ctx, width, &info, &output, "File");
                 (output, _) = frame(&ctx, width, &info, Vec::new());
-            } else if width == 600.0 {
+            } else if width == 320.0 {
                 let _ = click_text(&ctx, width, &info, &output, "More");
                 (output, _) = frame(&ctx, width, &info, Vec::new());
             }

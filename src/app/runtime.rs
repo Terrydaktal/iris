@@ -605,6 +605,7 @@ impl eframe::App for ImageViewer {
         self.show_comparison_path_dialog(ctx);
 
         if self.show_home_page {
+            Self::set_media_window_title(ctx, "");
             self.show_home_page_view(ctx);
             self.desktop.end_search_drop_frame();
             self.thumbnail_loader.reset_gallery_scroll();
