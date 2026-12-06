@@ -1154,28 +1154,46 @@ impl eframe::App for ImageViewer {
                             .as_ref()
                             .map(|name| is_video_path(Path::new(name)))
                             .unwrap_or_else(|| is_video_path(&path));
-                        if ui.button("📂 Show in parent folder").clicked() {
+                        if ui
+                            .button(Self::image_menu_label(
+                                ui,
+                                Some("📂"),
+                                "Show in parent folder",
+                            ))
+                            .clicked()
+                        {
                             let actual_path = self.resolve_actual_path(&path);
                             open_in_dolphin_or_fallback(&actual_path);
                             ui.close();
                         }
-                        if ui.button("📋 Copy Image Path").clicked() {
+                        if ui
+                            .button(Self::image_menu_label(ui, Some("📋"), "Copy Image Path"))
+                            .clicked()
+                        {
                             ui.ctx().copy_text(path.to_string_lossy().to_string());
                             ui.close();
                         }
-                        if ui.button("🖼 Copy Image").clicked() {
+                        if ui
+                            .button(Self::image_menu_label(ui, Some("🖼"), "Copy Image"))
+                            .clicked()
+                        {
                             let resolved_path = self.get_thumbnail_path(&path);
                             if let Err(err) = copy_image_file_to_clipboard(&resolved_path) {
                                 self.semantic_status = format!("Copy image failed: {err}");
                             }
                             ui.close();
                         }
-                        if !is_video_item && ui.button("✏ Edit image").clicked() {
+                        if !is_video_item
+                            && ui
+                                .button(Self::image_menu_label(ui, Some("✏"), "Edit image"))
+                                .clicked()
+                        {
                             self.start_image_editor(&path, ui.ctx());
                             ui.close();
                         }
                         if !is_video_item {
-                            ui.menu_button("🔄 Rotate image", |ui| {
+                            let label = Self::image_menu_label(ui, Some("🔄"), "Rotate image");
+                            ui.menu_button(label, |ui| {
                                 if ui.button("Rotate left").clicked() {
                                     self.set_viewer_rotation(
                                         &path,
@@ -1207,17 +1225,28 @@ impl eframe::App for ImageViewer {
                                 }
                             });
                         }
-                        ui.menu_button("Image Smoothing", |ui| {
+                        let label = Self::image_menu_label(ui, Some("≈"), "Image Smoothing");
+                        ui.menu_button(label, |ui| {
                             self.show_viewer_sampling_controls(ui);
                         });
-                        if ui.button("🔍 Fit Image / Recenter").clicked() {
+                        if ui
+                            .button(Self::image_menu_label(
+                                ui,
+                                Some("🔍"),
+                                "Fit Image / Recenter",
+                            ))
+                            .clicked()
+                        {
                             self.zoom = 1.0;
                             self.offset = egui::Vec2::ZERO;
                             self.apply_comparison_view_state_to_all();
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Show most similar").clicked() {
+                        if ui
+                            .button(Self::image_menu_label(ui, None, "Show most similar"))
+                            .clicked()
+                        {
                             let request = PendingSearchRequest::Similar {
                                 db_file_name: db_name.clone(),
                                 media_path: path.clone(),
@@ -1227,7 +1256,10 @@ impl eframe::App for ImageViewer {
                             self.request_search_action(request, ui.ctx());
                             ui.close();
                         }
-                        if ui.button("Show more of this person").clicked() {
+                        if ui
+                            .button(Self::image_menu_label(ui, None, "Show more of this person"))
+                            .clicked()
+                        {
                             let request = PendingSearchRequest::Person {
                                 db_file_name: db_name,
                                 media_path: path.clone(),
@@ -1237,7 +1269,8 @@ impl eframe::App for ImageViewer {
                             ui.close();
                         }
                         ui.separator();
-                        ui.menu_button("🎨 Viewport Background", |ui| {
+                        let label = Self::image_menu_label(ui, Some("🎨"), "Viewport Background");
+                        ui.menu_button(label, |ui| {
                             if ui
                                 .radio_value(&mut self.viewport_bg, None, "Default Theme")
                                 .clicked()

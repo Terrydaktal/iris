@@ -19,6 +19,22 @@ impl ImageViewState {
 }
 
 impl ImageViewer {
+    pub(crate) fn image_menu_label<'a>(
+        ui: &egui::Ui,
+        icon: Option<&'a str>,
+        label: &'a str,
+    ) -> (egui::Atom<'a>, egui::Atom<'a>) {
+        use egui::AtomExt as _;
+
+        let icon_width = ui.spacing().icon_width;
+        let icon_height = ui.text_style_height(&egui::TextStyle::Button);
+        let icon = icon.map(egui::Atom::from).unwrap_or_default();
+        (
+            icon.atom_size(egui::vec2(icon_width, icon_height)),
+            label.atom_shrink(true),
+        )
+    }
+
     pub(crate) fn image_context_menu<'a>(
         response: &'a egui::Response,
         path: &Path,
@@ -1150,6 +1166,40 @@ impl ImageViewer {
 mod context_menu_tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2};
+
+    #[test]
+    fn image_menu_labels_share_the_same_column() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    let _ = ui.button(ImageViewer::image_menu_label(ui, Some("✏"), "Edit image"));
+                    ui.menu_button(
+                        ImageViewer::image_menu_label(ui, Some("≈"), "Image Smoothing"),
+                        |_| {},
+                    );
+                    let _ = ui.button(ImageViewer::image_menu_label(ui, None, "Show most similar"));
+                });
+            });
+        });
+        let labels = ["Edit image", "Image Smoothing", "Show most similar"];
+        let positions: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if labels.contains(&text.galley.job.text.as_str()) => {
+                    Some(text.pos.x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(positions.len(), labels.len());
+        assert!(
+            positions
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs() < 0.01)
+        );
+    }
 
     #[derive(Default)]
     struct FrameResult {
