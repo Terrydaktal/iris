@@ -27,6 +27,7 @@ mod bootstrap;
 mod clipboard;
 mod desktop;
 mod diagnostics;
+mod editor_ink;
 mod formatting;
 mod hashing;
 mod media_scan;

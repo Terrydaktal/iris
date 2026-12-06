@@ -353,6 +353,7 @@ impl ImageViewer {
                     ),
                     source_path,
                     image,
+                    ink: Default::default(),
                     rotation_degrees: viewer_rotation,
                     crop_min: egui::pos2(0.0, 0.0),
                     crop_max: egui::pos2(1.0, 1.0),
@@ -540,6 +541,7 @@ impl ImageViewer {
             bail!("Crop area cannot be empty");
         }
         let cropped = editor.image.crop_imm(left, top, width, height);
+        let cropped = editor.ink.composite(cropped, left, top);
         let edited = Self::rotate_image_degrees(&cropped, editor.rotation_degrees)?;
         let format = image::ImageFormat::from_path(destination)
             .with_context(|| format!("Unsupported output format: {}", destination.display()))?;
@@ -636,8 +638,8 @@ impl ImageViewer {
             .fill(egui::Color32::from_black_alpha(210))
             .inner_margin(8.0)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Crop image");
+                ui.horizontal_wrapped(|ui| {
+                    editor_for_ui.ink.controls(ui);
                     ui.separator();
                     if ui.button("Rotate left").clicked() {
                         editor_for_ui.rotation_degrees = Self::normalized_rotation_degrees(
@@ -655,17 +657,19 @@ impl ImageViewer {
                             .suffix("°")
                             .step_by(1.0),
                     );
-                    if ui.button("Reset crop").clicked() {
-                        editor_for_ui.crop_min = egui::pos2(0.0, 0.0);
-                        editor_for_ui.crop_max = egui::pos2(1.0, 1.0);
-                    }
-                    if ui.button("Fit width").clicked() {
-                        editor_for_ui.crop_min.x = 0.0;
-                        editor_for_ui.crop_max.x = 1.0;
-                    }
-                    if ui.button("Fit height").clicked() {
-                        editor_for_ui.crop_min.y = 0.0;
-                        editor_for_ui.crop_max.y = 1.0;
+                    if !editor_for_ui.ink.draw_mode() {
+                        if ui.button("Reset crop").clicked() {
+                            editor_for_ui.crop_min = egui::pos2(0.0, 0.0);
+                            editor_for_ui.crop_max = egui::pos2(1.0, 1.0);
+                        }
+                        if ui.button("Fit width").clicked() {
+                            editor_for_ui.crop_min.x = 0.0;
+                            editor_for_ui.crop_max.x = 1.0;
+                        }
+                        if ui.button("Fit height").clicked() {
+                            editor_for_ui.crop_min.y = 0.0;
+                            editor_for_ui.crop_max.y = 1.0;
+                        }
                     }
                     ui.separator();
                     if ui.button("Save in place").clicked() {
@@ -701,7 +705,12 @@ impl ImageViewer {
                     }
                 });
 
-                ui.label("Drag outside the selection to create a crop, inside it to move, or its edges and corners to resize.");
+                let draw_mode = editor_for_ui.ink.draw_mode();
+                ui.label(if draw_mode {
+                    "Drag to draw. Only the area inside the crop is saved."
+                } else {
+                    "Drag outside the selection to create a crop, inside it to move, or its edges and corners to resize."
+                });
                 if !editor_for_ui.status.is_empty() {
                     ui.label(&editor_for_ui.status);
                 }
@@ -715,6 +724,9 @@ impl ImageViewer {
                 let rotated_source_size = Self::rotated_bounding_size(source_size, angle);
                 let fit_scale = (available.x / rotated_source_size.x.max(1.0))
                     .min(available.y / rotated_source_size.y.max(1.0));
+                if fit_scale <= 0.0 {
+                    return;
+                }
                 let draw_size = source_size * fit_scale;
                 let rotated_draw_size = rotated_source_size * fit_scale;
                 let (viewport_rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
@@ -727,6 +739,12 @@ impl ImageViewer {
                     egui::Sense::click_and_drag(),
                 );
                 let rotate_point = |point| Self::rotate_point(point, image_rect.center(), angle);
+                if draw_mode {
+                    editor_for_ui.ink.interact(&crop_response, source_size, fit_scale, |point| {
+                        ((Self::rotate_point(point, image_rect.center(), -angle)
+                            - image_rect.min) / fit_scale).to_pos2()
+                    });
+                }
                 let pointer_to_normalized = |pointer: egui::Pos2| {
                     let pointer = Self::rotate_point(pointer, image_rect.center(), -angle);
                     egui::pos2(
@@ -746,12 +764,16 @@ impl ImageViewer {
                 );
                 let paint_image_region =
                     |rect: egui::Rect, uv: egui::Rect, tint: egui::Color32| {
-                        let mut mesh = egui::Mesh::with_texture(editor_for_ui.texture.id());
-                        mesh.add_rect_with_uv(rect, uv, tint);
-                        for vertex in &mut mesh.vertices {
-                            vertex.pos = rotate_point(vertex.pos);
+                        for texture in std::iter::once(editor_for_ui.texture.id())
+                            .chain(editor_for_ui.ink.texture())
+                        {
+                            let mut mesh = egui::Mesh::with_texture(texture);
+                            mesh.add_rect_with_uv(rect, uv, tint);
+                            for vertex in &mut mesh.vertices {
+                                vertex.pos = rotate_point(vertex.pos);
+                            }
+                            ui.painter().add(egui::Shape::mesh(mesh));
                         }
-                        ui.painter().add(egui::Shape::mesh(mesh));
                     };
                 paint_image_region(
                     image_rect,
@@ -763,6 +785,10 @@ impl ImageViewer {
                     egui::Rect::from_min_max(editor_for_ui.crop_min, editor_for_ui.crop_max),
                     egui::Color32::WHITE,
                 );
+                if draw_mode {
+                    editor_for_ui.crop_drag_mode = None;
+                    return;
+                }
 
                 let handle_distance = 14.0;
                 if crop_response.hovered() {

@@ -243,6 +243,8 @@ The toolbar stays one row high. `File` contains Filesystem, Open File, and Compa
 
 The mouse wheel zooms up to 256 times the fitted view. Right-click the image and open `Image Smoothing` to choose how enlarged images look. `Smooth` is the default; `Pixel Sharp` shows distinct source pixels. Downscaling stays smooth in both modes. The choice applies to the current window, including comparison images, and switches immediately without reloading the image or creating a second GPU texture. At native zoom and above, Iris requires a full-resolution crop instead of reusing a slightly downsampled one. Enlarging the image cannot add detail beyond the original pixels.
 
+Right-click and choose `Edit image` to crop, rotate, or draw. Choose `Draw` for a freehand brush with adjustable colour and width. Strokes rotate with the image, and only marks inside the crop are saved. Use `Undo stroke` to remove the last mark, or `Save edited copy` to keep the original untouched.
+
 Left-drag the image in the main viewer to pan it. Keep holding the button and drag outside the Iris window to turn that gesture into a file drag, then release over another application to drop the original file. `Shift` + drag starts a file drag immediately. File drag-and-drop currently requires native Wayland.
 
 Video playback opens in `mpv` from the gallery, context menu, and duplicates sidebar. On Wayland, Iris passes a fresh activation token from the click so the player can take focus when it opens.

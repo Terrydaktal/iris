@@ -468,6 +468,7 @@ pub(crate) struct ImageEditor {
     pub(crate) source_path: PathBuf,
     pub(crate) image: image::DynamicImage,
     pub(crate) texture: egui::TextureHandle,
+    pub(crate) ink: super::editor_ink::EditorInk,
     pub(crate) rotation_degrees: f32,
     pub(crate) crop_min: egui::Pos2,
     pub(crate) crop_max: egui::Pos2,
