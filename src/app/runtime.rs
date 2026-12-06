@@ -1145,8 +1145,7 @@ impl eframe::App for ImageViewer {
                         self.apply_comparison_view_state_to_all();
                     }
 
-                    // Right click context menu to copy path, image, or recenter
-                    response.context_menu(|ui| {
+                    Self::image_context_menu(&response, &path).show(|ui| {
                         let db_name = self.resolve_db_filename(&path);
                         let is_video_item = db_name
                             .as_ref()

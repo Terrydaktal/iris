@@ -19,6 +19,69 @@ impl ImageViewState {
 }
 
 impl ImageViewer {
+    pub(crate) fn image_context_menu<'a>(
+        response: &'a egui::Response,
+        path: &Path,
+    ) -> egui::Popup<'a> {
+        let ctx = &response.ctx;
+        let (press, release, focused) = ctx.input(|input| {
+            let (mut press, mut release) = (None, None);
+            for event in &input.events {
+                if let egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    ..
+                } = event
+                {
+                    if *pressed {
+                        press = Some(*pos);
+                        release = None;
+                    } else {
+                        release = Some(*pos);
+                    }
+                }
+            }
+            (press, release, input.focused)
+        });
+
+        let is_over_image = |pos| {
+            response.enabled()
+                && response.interact_rect.contains(pos)
+                && ctx
+                    .layer_id_at(pos)
+                    .is_none_or(|layer| layer == response.layer_id)
+        };
+        // egui discards a click after movement. Track the right-button gesture separately.
+        let mut open = response.long_touched();
+        if press.is_some() || release.is_some() || !focused {
+            let press_id = response.id.with("image_context_press");
+            let started_here = press.map(is_over_image);
+            let pressed_on_image = ctx.data_mut(|data| {
+                let pressed_path = data.remove_temp::<PathBuf>(press_id);
+                let pressed_on_image = focused
+                    && started_here.unwrap_or_else(|| pressed_path.as_deref() == Some(path));
+                if pressed_on_image && release.is_none() {
+                    data.insert_temp(press_id, path.to_path_buf());
+                }
+                pressed_on_image
+            });
+            open |= pressed_on_image && release.is_some_and(is_over_image);
+        }
+        let popup = egui::Popup::context_menu(response);
+        if open {
+            popup
+                .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        } else {
+            popup.open_memory(
+                response
+                    .clicked()
+                    .then_some(egui::SetOpenCommand::Bool(false)),
+            )
+        }
+    }
+
     pub(crate) fn show_viewer_sampling_controls(&mut self, ui: &mut egui::Ui) {
         let mut sampling = self.viewer_sampling;
         ui.selectable_value(&mut sampling, ViewerSampling::Smooth, "Smooth")
@@ -1054,6 +1117,112 @@ impl ImageViewer {
 
     pub(crate) fn current_folder_has_db_mappings(&self) -> bool {
         self.folder_has_db_mappings(&self.default_semantic_folder().to_string_lossy())
+    }
+}
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+
+    #[derive(Default)]
+    struct FrameResult {
+        menu_open: bool,
+        secondary_clicked: bool,
+        panning: bool,
+    }
+
+    fn frame(ctx: &egui::Context, events: Vec<Event>) -> FrameResult {
+        let mut result = FrameResult::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(500.0, 360.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, response) = ui.allocate_exact_size(
+                        egui::vec2(350.0, 280.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    result.secondary_clicked = response.secondary_clicked();
+                    result.panning = response.dragged_by(PointerButton::Primary);
+                    result.menu_open =
+                        ImageViewer::image_context_menu(&response, Path::new("fixture.jpg"))
+                            .show(|ui| {
+                                ui.label("Image menu");
+                            })
+                            .is_some();
+                });
+            },
+        );
+        result
+    }
+
+    fn button(button: PointerButton, pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn moving_right_click_opens_image_menu_even_when_events_share_a_frame() {
+        let start = egui::pos2(80.0, 80.0);
+        let end = egui::pos2(110.0, 100.0);
+        for single_frame in [false, true] {
+            let ctx = egui::Context::default();
+            frame(&ctx, vec![Event::PointerMoved(start)]);
+            let mut events = vec![button(PointerButton::Secondary, start, true)];
+            if !single_frame {
+                assert!(!frame(&ctx, std::mem::take(&mut events)).menu_open);
+                assert!(!frame(&ctx, vec![Event::PointerMoved(end)]).panning);
+            } else {
+                events.push(Event::PointerMoved(end));
+            }
+            events.push(button(PointerButton::Secondary, end, false));
+            let released = frame(&ctx, events);
+            assert!(!released.secondary_clicked);
+            assert!(released.menu_open);
+            assert!(frame(&ctx, vec![Event::PointerMoved(end)]).menu_open);
+        }
+    }
+
+    #[test]
+    fn image_menu_requires_right_press_to_start_in_the_image_viewer() {
+        let ctx = egui::Context::default();
+        let inside = egui::pos2(80.0, 80.0);
+        let outside = egui::pos2(420.0, 80.0);
+        frame(&ctx, vec![Event::PointerMoved(outside)]);
+        assert!(
+            !frame(
+                &ctx,
+                vec![
+                    button(PointerButton::Secondary, outside, true),
+                    Event::PointerMoved(inside),
+                    button(PointerButton::Secondary, inside, false),
+                ],
+            )
+            .menu_open
+        );
+
+        let moved = egui::pos2(110.0, 100.0);
+        frame(&ctx, vec![button(PointerButton::Primary, inside, true)]);
+        let drag = frame(&ctx, vec![Event::PointerMoved(moved)]);
+        assert!(drag.panning);
+        assert!(!drag.menu_open);
+        frame(&ctx, vec![button(PointerButton::Primary, moved, false)]);
+
+        frame(&ctx, vec![button(PointerButton::Secondary, moved, true)]);
+        let still = frame(&ctx, vec![button(PointerButton::Secondary, moved, false)]);
+        assert!(still.secondary_clicked);
+        assert!(still.menu_open);
     }
 }
 
