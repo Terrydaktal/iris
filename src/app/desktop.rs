@@ -331,6 +331,13 @@ impl DesktopIntegration {
         Ok(())
     }
 
+    pub(crate) fn anchor_window_resize(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = &self.wayland {
+            wayland.borrow_mut().anchor_window_resize();
+        }
+    }
+
     pub(crate) fn begin_search_drop_frame(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = &mut self.wayland {
@@ -434,7 +441,7 @@ mod wayland {
     use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
-    use wayland_client::backend::Backend;
+    use wayland_client::backend::{Backend, ObjectId};
     use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
     use wayland_client::protocol::wl_data_device_manager::{self, DndAction, WlDataDeviceManager};
     use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
@@ -450,6 +457,8 @@ mod wayland {
     use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::{
         self, XdgActivationV1,
     };
+
+    mod plasma_resize;
 
     const BTN_LEFT: u32 = 0x110;
 
@@ -473,6 +482,7 @@ mod wayland {
         pointer: Option<WlPointer>,
         data_device: Option<WlDataDevice>,
         window_surface: usize,
+        resize_anchor: plasma_resize::WindowAnchor,
         incoming: IncomingFiles,
         pointer_surface: Option<WlSurface>,
         press_surface: Option<WlSurface>,
@@ -556,6 +566,13 @@ mod wayland {
                 return Err("Iris has no native Wayland window".to_string());
             };
             self.state.window_surface = window.surface.as_ptr() as usize;
+            // The window handle borrows Winit's live surface on our shared display.
+            if let Ok(id) = unsafe {
+                ObjectId::from_ptr(WlSurface::interface(), window.surface.as_ptr().cast())
+            } && let Ok(surface) = WlSurface::from_id(&self.connection, id)
+            {
+                self.state.resize_anchor.set_surface(surface);
+            }
             let ctx = &creation_context.egui_ctx;
             self.state.incoming = IncomingFiles::new(ctx.clone());
             Ok(self)
@@ -567,6 +584,12 @@ mod wayland {
             {
                 self.dispatch_error = Some(format!("Wayland desktop dispatch failed: {error}"));
             }
+            let _ = self.connection.flush();
+        }
+
+        pub(super) fn anchor_window_resize(&mut self) {
+            self.dispatch_events();
+            self.state.resize_anchor.anchor(&self.queue.handle());
             let _ = self.connection.flush();
         }
 
@@ -740,6 +763,10 @@ mod wayland {
             } else if interface == WlSeat::interface().name && state.seat.is_none() {
                 state.seat = Some(registry.bind(name, version.min(7), qh, ()));
                 state.ensure_drag_devices(qh);
+            } else {
+                state
+                    .resize_anchor
+                    .bind_global(registry, name, &interface, version, qh);
             }
         }
     }

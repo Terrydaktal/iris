@@ -16,7 +16,8 @@ impl ImageViewer {
         })
     }
 
-    pub(crate) fn set_window_width(ctx: &egui::Context, width: f32, height: f32) {
+    fn set_window_width(&self, ctx: &egui::Context, width: f32, height: f32) {
+        self.desktop.anchor_window_resize();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
     }
 
@@ -28,7 +29,7 @@ impl ImageViewer {
 
         let current_size = Self::viewport_inner_size(ctx);
         let target_width = (current_size.x + Self::SIDE_PANEL_WIDTH).max(Self::MIN_WINDOW_WIDTH);
-        Self::set_window_width(ctx, target_width, current_size.y);
+        self.set_window_width(ctx, target_width, current_size.y);
         self.side_panel_window_expanded = true;
         self.side_panel_open_pending = true;
         self.side_panel_expand_target_width = Some(target_width);
@@ -57,7 +58,7 @@ impl ImageViewer {
             } else {
                 (current_size.x - Self::SIDE_PANEL_WIDTH).max(Self::MIN_WINDOW_WIDTH)
             };
-            Self::set_window_width(ctx, target_width, current_size.y);
+            self.set_window_width(ctx, target_width, current_size.y);
             self.side_panel_window_expanded = false;
             ctx.request_repaint();
         }
