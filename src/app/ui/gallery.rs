@@ -1009,7 +1009,7 @@ impl ImageViewer {
                     if let Some((position, item)) = single_clicked_item {
                         self.select_gallery_item(item, position, is_active_semantic_search, navigation_indices.clone());
                         self.update_current_file_info();
-                        if self.show_exif || self.side_panel_open_pending {
+                        if self.show_exif || self.side_panel_opening() {
                             self.update_side_panel_metadata_if_needed();
                         } else {
                             self.open_side_panel(ui.ctx(), SidePanelMode::Duplicates);

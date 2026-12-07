@@ -297,7 +297,7 @@ impl eframe::App for ImageViewer {
         self.poll_semantic_date_sort(ctx);
         self.poll_filename_search(ctx);
 
-        let needs_database = (self.show_exif || self.side_panel_open_pending)
+        let needs_database = (self.show_exif || self.side_panel_opening())
             && self.side_panel_mode == SidePanelMode::Duplicates;
         if needs_database && !self.db_loaded && !self.db_loading {
             let is_ai = if let Some(p) = self.images.get(self.current_index) {
@@ -603,6 +603,7 @@ impl eframe::App for ImageViewer {
         }
 
         self.show_comparison_path_dialog(ctx);
+        self.apply_pending_side_panel_resize(ctx);
 
         if self.show_home_page {
             Self::set_media_window_title(ctx, "");
@@ -615,9 +616,7 @@ impl eframe::App for ImageViewer {
 
         self.show_top_bar(ctx);
 
-        self.apply_pending_side_panel_open(ctx);
-
-        // Side panel opens only after the native window has expanded, avoiding gallery reflow flicker.
+        // Change sidebar visibility on the frame with the new native window width.
         if self.show_exif {
             egui::SidePanel::right("exif_panel")
                 .resizable(false)

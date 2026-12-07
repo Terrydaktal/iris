@@ -390,7 +390,7 @@ impl ImageViewer {
             details: &details,
             position: &position,
             gallery: self.show_grid,
-            layout: (self.show_exif || self.side_panel_open_pending)
+            layout: (self.show_exif || self.side_panel_opening())
                 && self.side_panel_mode == SidePanelMode::Layout,
             comparison,
         };

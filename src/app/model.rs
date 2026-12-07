@@ -486,6 +486,20 @@ pub(crate) struct EditorSource {
     pub(crate) image: image::DynamicImage,
     pub(crate) preview: egui::ColorImage,
 }
+
+pub(crate) struct SidePanelResize {
+    pub(crate) original_width: f32,
+    pub(crate) target_width: f32,
+    pub(crate) added_width: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SidePanelTransition {
+    pub(crate) opening: bool,
+    pub(crate) target_width: f32,
+    pub(crate) deadline: Instant,
+}
+
 pub(crate) struct ImageViewer {
     pub(crate) advanced_clip: super::ui::advanced_search::AdvancedClipState,
     pub(crate) diagnostics: DiagnosticState,
@@ -507,10 +521,8 @@ pub(crate) struct ImageViewer {
     pub(crate) side_panel_metadata_path: Option<PathBuf>,
     pub(crate) side_panel_layout_path: Option<PathBuf>,
     pub(crate) show_exif: bool,
-    pub(crate) side_panel_window_expanded: bool,
-    pub(crate) side_panel_open_pending: bool,
-    pub(crate) side_panel_expand_target_width: Option<f32>,
-    pub(crate) side_panel_open_pending_frames: u8,
+    pub(crate) side_panel_resize: Option<SidePanelResize>,
+    pub(crate) side_panel_transition: Option<SidePanelTransition>,
     pub(crate) chunks: Vec<FileChunk>,
     pub(crate) viewport_bg: Option<egui::Color32>,
     pub(crate) pending_initial_window_size: Option<egui::Vec2>,
