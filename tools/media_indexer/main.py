@@ -1971,7 +1971,8 @@ def mark_face_failure_record(
     base["collection_id"] = item.collection_id
     base["is_video"] = item.is_video
     base["skip_processing"] = False
-    base["face_groups"] = empty_face_groups(item)
+    if not item.is_video:
+        base["face_groups"] = empty_face_groups(item)
     base["processing_error_stage"] = "faces"
     base["processing_error"] = message[:500]
     recompute_aggregate_fields(base)
@@ -2001,7 +2002,8 @@ def mark_paddle_failure_record(
     base["collection_id"] = item.collection_id
     base["is_video"] = item.is_video
     base["skip_processing"] = False
-    base["ocr_groups"] = empty_ocr_groups(item)
+    if not item.is_video:
+        base["ocr_groups"] = empty_ocr_groups(item)
     base["processing_error_stage"] = "paddle_ocr"
     base["processing_error"] = message[:500]
     recompute_aggregate_fields(base)
@@ -3559,6 +3561,8 @@ def mark_stale_face_status_if_needed(
         return
 
     rec = records.get(item.file_name)
+    if item.is_video and getattr(cfg, "journal", None):
+        return  # Resume from the last successful frame, not a synthetic negative.
     if face_stage_complete(rec, item):
         return
     if skip_processing_applies(rec):
@@ -3818,6 +3822,25 @@ def checkpoint_frame(cfg, item, frame, stage, value):
 def _embed_pending_clip_items(cfg, pending, embedder):
     batch_size = cfg.clip_batch_size if cfg.clip_batch_files else 1
     for batch in clip_photo_batches(pending, batch_size):
+        if batch[0].is_video and getattr(cfg, "journal", None):
+            item = batch[0]
+            try:
+                force = should_rerun_stage(cfg, "4a")
+                vectors = [None if force else (f.saved or {}).get("clip") for f in item.frame_refs]
+                todo = [i for i, value in enumerate(vectors) if value is None]
+                for start in range(0, len(todo), cfg.clip_batch_size):
+                    indices = todo[start:start + cfg.clip_batch_size]
+                    inputs = [read_image_bgr(item.frame_refs[i].image_path) for i in indices]
+                    for i, vector in zip(indices, embedder.embed_frames(inputs), strict=True):
+                        vectors[i] = vector
+                        checkpoint_frame(cfg, item, item.frame_refs[i], "clip", vector)
+            except Exception as exc:
+                if is_gpu_runtime_error(exc):
+                    raise
+                yield item, None, exc
+            else:
+                yield item, vectors, None
+            continue
         loaded = []
         for item in batch:
             if not item.is_video and getattr(cfg, "journal", None) and not should_rerun_stage(cfg, "4a"):
@@ -4341,6 +4364,10 @@ def existing_stills_valid(
 ) -> bool:
     if not manifest:
         return False
+    if getattr(cfg,"source_digests",None):
+        key=scoped_file_name(cfg,video_path)
+        if manifest.get("sha256") != cfg.source_digests.get(key):
+            return False
     if manifest.get("source_size") != video_path.stat().st_size:
         return False
     if manifest.get("source_mtime_ns") != video_path.stat().st_mtime_ns:
@@ -4368,11 +4395,12 @@ def extract_stills_for_video(
     cfg: AppConfig,
     video_dir: Path,
     force: bool = False,
+    *, planned=None, needed=None, cached=None,
 ) -> list[FrameRef]:
     video_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = video_dir / "manifest.json"
     manifest = load_manifest(manifest_path)
-    if not force and existing_stills_valid(manifest, video_path, cfg, video_dir):
+    if planned is None and not force and existing_stills_valid(manifest, video_path, cfg, video_dir):
         return [
             FrameRef(
                 timestamp_sec=round_timestamp(float(frame["timestamp_sec"])),
@@ -4381,43 +4409,82 @@ def extract_stills_for_video(
             for frame in manifest["frames"]
         ]
 
-    for old_jpg in video_dir.glob("*.jpg"):
-        old_jpg.unlink()
+    timestamps = [ref.timestamp_sec for ref in planned] if planned else detect_scene_timestamps(video_path, cfg)
+    if planned:
+        entries = [
+            {"timestamp_sec": ref.timestamp_sec,
+             "image_file": ref.image_path.name if ref.image_path.parent == video_dir and ref.timestamp_sec in cached else None}
+            for ref in planned
+        ]
+        manifest_data = {
+            "sha256": cfg.source_digests[scoped_file_name(cfg, video_path)],
+            "source_size": video_path.stat().st_size,
+            "source_mtime_ns": video_path.stat().st_mtime_ns,
+            "scene_threshold": cfg.scene_threshold,
+            "scene_min_scene_len": cfg.scene_min_scene_len,
+            "max_stills_per_video": MAX_STILLS_PER_VIDEO,
+            "frames": entries,
+        }
+        write_manifest(manifest_path, manifest_data)
 
-    timestamps = detect_scene_timestamps(video_path, cfg)
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video for still extraction: {video_path}")
+    def sequential_frame(index):
+        # Broken seek tables can report EOF for a perfectly decodable frame.
+        # Decode from the start by ordinal; never substitute an arbitrary still.
+        reader = cv2.VideoCapture(str(local_media(video_path)))
+        try:
+            for _ in range(index):
+                if not reader.grab():
+                    return False, None
+            return reader.read()
+        finally:
+            reader.release()
 
-    frames: list[FrameRef] = []
-    try:
+    def extract(cap, decoder):
+        frames: list[FrameRef] = []
         fps = cap.get(cv2.CAP_PROP_FPS)
         for idx, timestamp_sec in enumerate(timestamps):
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(timestamp_sec) * 1000.0)
-            ok, frame = cap.read()
+            if needed is not None and (timestamp_sec not in needed or entries[idx]["image_file"]):
+                continue
+            if decoder:
+                frame = decoder.sample(int(timestamp_sec * fps + 0.5))
+                ok = True
+            else:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(timestamp_sec) * 1000.0)
+                ok, frame = cap.read()
             if not ok and fps and fps > 0:
                 frame_idx = int(round(float(timestamp_sec) * float(fps)))
                 cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, frame_idx))
                 ok, frame = cap.read()
+                if not ok or frame is None:
+                    ok, frame = sequential_frame(int(timestamp_sec * fps))
             if not ok or frame is None:
-                continue
+                raise RuntimeError(f"Cannot decode frame at {timestamp_sec}s")
             ms = int(round(float(timestamp_sec) * 1000.0))
             image_file = f"t_{idx:04d}_{ms:010d}.jpg"
             image_path = video_dir / image_file
-            cv2.imwrite(str(image_path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            staging_path=image_path.with_suffix(".partial.jpg")
+            if not cv2.imwrite(str(staging_path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95]):
+                raise OSError("Cannot save video still")
+            staging_path.replace(image_path)
+            if planned:
+                entries[idx]["image_file"] = image_file
+                write_manifest(manifest_path, manifest_data)
             frames.append(
                 FrameRef(
                     timestamp_sec=round_timestamp(timestamp_sec),
                     image_path=image_path.resolve(),
                 )
             )
-    finally:
-        cap.release()
+        return frames
 
+    frames = acceleration.video_operation(video_path, cfg, extract)
+    if planned:
+        return planned
     if not frames:
         raise RuntimeError(f"PySceneDetect produced no usable stills for: {video_path}")
 
     manifest_data = {
+        "sha256": cfg.source_digests.get(scoped_file_name(cfg,video_path)) if getattr(cfg,"source_digests",None) else None,
         "source_size": video_path.stat().st_size,
         "source_mtime_ns": video_path.stat().st_mtime_ns,
         "scene_threshold": cfg.scene_threshold,
@@ -4435,18 +4502,64 @@ def extract_stills_for_video(
     return frames
 
 
+def video_results_complete(cfg, path, name, record):
+    """Only for journal-verified videos with the same digest and model profile."""
+    if (not record or not record.get("is_video") or record.get("processing_error")
+            or cfg.rerun_stages or cfg.rerun_paddle_ocr or cfg.rerun_face_failures
+            or cfg.rerun_zero_face_detections or cfg.wipe_paddle_failures_before_run):
+        return False
+    hashes = normalize_video_frame_phashes(record.get("video_frame_phashes"))
+    if not hashes or len(hashes) != len(record["video_frame_phashes"]):
+        return False
+    # These are only used by the completeness predicates, never for inference.
+    frames = [FrameRef(group["timestamp_sec"], path) for group in hashes]
+    item = MediaItem(path, name, cfg.collection_id, True, frames)
+    return (clip_stage_complete(record, item) and face_stage_complete(record, item)
+            and paddle_stage_complete(record, item) and easyocr_stage_complete(record, item))
+
+
 def extract_video_stills(
     cfg: AppConfig,
     video_paths: list[Path],
     records: dict[str, dict[str, Any]],
+    journal=None,
 ) -> tuple[Path, dict[Path, list[FrameRef]]]:
     root = scene_stills_root(cfg.input_dir, cfg.db_dir)
     root.mkdir(parents=True, exist_ok=True)
     frame_map: dict[Path, list[FrameRef]] = {}
 
     videos_to_extract: list[Path] = []
+    reused = 0
     failed_count = 0
     force = should_rerun_stage(cfg, "2")
+    if journal is not None and hasattr(journal, "scene_times"):
+        import video_resume
+        groups = {}
+        for path in video_paths:
+            key = scoped_file_name(cfg, path)
+            if not force and skip_processing_applies(records.get(key)):
+                frame_map[path] = []
+                continue
+            groups.setdefault(journal.keys[key], []).append(path)
+        for paths in progress(groups.values(), desc="Stage 2/8 video resume", unit="video"):
+            try:
+                refs = video_resume.plan(sys.modules[__name__], cfg, journal, records, paths, root)
+            except (ValueError, RuntimeError, cv2.error) as exc:
+                print_error(f"[video] {paths[0].name}: {exc}; retained for retry")
+                journal.failed_videos.update(paths)
+                refs = []
+            else:
+                if not refs:
+                    reused += len(paths)
+            for path in paths:
+                frame_map[path] = refs
+        counts = journal.video_counts
+        print_info(f"[video] {reused:,} complete paths skipped; "
+                   f"{counts['saved_plans']:,} saved scene plans reused; "
+                   f"{counts['scene_scans']:,} scene scans; "
+                   f"{counts['decoded_stills']:,} stills extracted; "
+                   f"{len(journal.failed_videos):,} failed")
+        return root, frame_map
     for video_path in video_paths:
         file_name = scoped_file_name(cfg, video_path)
         existing = records.get(file_name)
@@ -4454,8 +4567,14 @@ def extract_video_stills(
             continue
         if not force and load_existing_video_frame_refs(cfg, video_path):
             continue
+        if (journal is not None and file_name in journal.keys
+                and file_name not in journal.untracked and file_name not in journal.changed
+                and video_results_complete(cfg, video_path, file_name, existing)):
+            reused += 1
+            continue
         videos_to_extract.append(video_path)
 
+    print_info(f"[video] {reused:,} complete without still cache; {len(videos_to_extract):,} require decoding")
     for video_path in progress(videos_to_extract, desc="Stage 2/8 PySceneDetect", unit="video"):
         video_dir = build_video_output_dir(cfg.input_dir, video_path, root)
         try:
@@ -4667,6 +4786,8 @@ def run_video_frame_phash_stage(
     current_video_frame_refs: dict[str, list[FrameRef]] = {}
     current_video_hashes: dict[str, dict[float, str]] = {}
     pending_frame_hashes: list[tuple[str, FrameRef]] = []
+    consumers = {}
+    journal = getattr(cfg, "journal", None)
     reused_frame_count = 0
     force = should_rerun_stage(cfg, "3c")
 
@@ -4674,7 +4795,7 @@ def run_video_frame_phash_stage(
         file_name = scoped_file_name(cfg, video_path)
         record = records.get(file_name, default_record(file_name, True, cfg.collection_id))
         frame_refs = extracted_video_frame_map.get(video_path)
-        allow_existing_hashes = frame_refs is None and not force
+        allow_existing_hashes = not force and (frame_refs is None or journal is not None)
         if frame_refs is None:
             frame_refs = load_existing_video_frame_refs(cfg, video_path)
         current_video_frame_refs[file_name] = frame_refs
@@ -4689,11 +4810,15 @@ def run_video_frame_phash_stage(
         for frame_ref in frame_refs:
             timestamp_sec = round_timestamp(frame_ref.timestamp_sec)
             existing_hash = existing_hashes.get(timestamp_sec)
+            if not force and frame_ref.saved is not None:
+                existing_hash = frame_ref.saved.get("hash")
             if existing_hash is not None:
                 current_hashes[timestamp_sec] = existing_hash
                 reused_frame_count += 1
             else:
-                pending_frame_hashes.append((file_name, frame_ref))
+                if frame_ref.image_path not in consumers:
+                    pending_frame_hashes.append((file_name, frame_ref))
+                consumers.setdefault(frame_ref.image_path, []).append(file_name)
         current_video_hashes[file_name] = current_hashes
 
     print(
@@ -4724,7 +4849,14 @@ def run_video_frame_phash_stage(
                 print_error(f"[video-frame-phash] failed: {file_name}: {frame_ref.image_path}: {exc}")
                 continue
             timestamp_sec = round_timestamp(frame_ref.timestamp_sec)
-            current_video_hashes[file_name][timestamp_sec] = phash_hex
+            for target in consumers[frame_ref.image_path]:
+                current_video_hashes[target][timestamp_sec] = phash_hex
+            if journal:
+                journal.save_hash(file_name, f"frame:{timestamp_sec}", phash_hex)
+    if journal:
+        journal.db.commit()
+        if failed_frame_count:
+            raise RuntimeError(f"{failed_frame_count} still hashes failed; successful hashes checkpointed")
     write_status(
         cfg,
         stage="video_frame_phash",
@@ -5381,6 +5513,17 @@ def run_sift_master_match_stage(
     changed: set[str] = set()
     upsert_batch: list[dict[str, Any]] = []
     pending = master_items
+    journal = getattr(cfg, "journal", None)
+    checkpoints = {}
+    if journal:
+        settings = [clip_table.version, cfg.sift_candidate_topk, cfg.sift_min_ratio,
+                    cfg.sift_min_inliers, cfg.sift_min_inlier_ratio, cfg.sift_contrast_threshold,
+                    cfg.sift_max_side, cfg.sift_max_features, cfg.sift_max_ransac_matches]
+        fingerprint = hashlib.sha256(json.dumps(settings).encode())
+        for key in sorted(eligible_files):
+            fingerprint.update(json.dumps([key, journal.keys[key]]).encode())
+        scope = fingerprint.hexdigest()
+    results = {}
     print(
         f"[sift-clip] master-only mode: evaluating {len(pending)} pHash-surviving masters "
         f"with top{cfg.sift_candidate_topk} CLIP candidates"
@@ -5398,6 +5541,19 @@ def run_sift_master_match_stage(
             continue
         if not force and base.get("sift_match_checked") is True:
             continue
+        if journal:
+            task = hashlib.sha256((scope + item.file_name).encode()).hexdigest()
+            checkpoints[item.file_name] = task
+            saved = {} if force else journal.saved(task)
+            if "sift" in saved:
+                results[item.file_name] = saved["sift"]
+                jobs.append((item.file_name, item.collection_id, []))
+                continue
+            if "shortlist" in saved:
+                candidates = saved["shortlist"]
+                total_candidates += len(candidates)
+                jobs.append((item.file_name, item.collection_id, candidates))
+                continue
         query_vector = clip_vector_for_record(base)
         if query_vector is None:
             zero_candidate_jobs += 1
@@ -5411,6 +5567,8 @@ def run_sift_master_match_stage(
             cfg.sift_candidate_topk,
             eligible_files,
         )
+        if journal:
+            journal.save("shortlist", {task: candidates})
         total_candidates += len(candidates)
         if not candidates:
             zero_candidate_jobs += 1
@@ -5428,11 +5586,10 @@ def run_sift_master_match_stage(
         f"{zero_candidate_jobs} with no candidates"
     )
 
-    results: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
     max_workers = max(1, int(cfg.hash_workers))
     max_in_flight = max_workers * 8
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        job_iter = iter(jobs)
+        job_iter = (job for job in jobs if job[0] not in results)
         in_flight: set[Future] = set()
         future_to_job: dict[Future, tuple[str, str]] = {}
 
@@ -5466,6 +5623,7 @@ def run_sift_master_match_stage(
             bar_format=PROGRESS_BAR_FORMAT,
         )
         try:
+            pbar.update(len(results))
             while in_flight:
                 done_futures = next(as_completed(in_flight))
                 completed: list[Future] = [done_futures]
@@ -5475,10 +5633,10 @@ def run_sift_master_match_stage(
                     try:
                         best_match, best_metrics = future.result()
                     except Exception as exc:
-                        print_error(f"[sift] failed: {file_name}: {exc}")
-                        best_match = None
-                        best_metrics = None
+                        raise RuntimeError(f"SIFT failed for {file_name}; resume to retry") from exc
                     results[file_name] = (best_match, best_metrics)
+                    if journal:
+                        journal.save("sift", {checkpoints[file_name]: results[file_name]})
                     pbar.update(1)
 
                 while len(in_flight) < max_in_flight and submit_next_job():
@@ -5621,6 +5779,8 @@ def run_sift_master_match_stage(
             append_stage_upsert(table, records, upsert_batch, base)
             changed.add(file_name)
     upsert_records_batch(table, records, upsert_batch)
+    if journal:
+        journal.discard(checkpoints.values())
     report_stage_complete("Stage 5b/8 SIFT master match", len(master_items), "image masters")
     return changed
 
@@ -6196,7 +6356,7 @@ def run_index(cfg,journal):
         managed_pipeline.capabilities(cfg)
     journal.prepare(api,cfg,records,table)
     changed_file_names = run_video_hash_gate_stage(cfg, table, records, video_paths)
-    _, video_frame_map = extract_video_stills(cfg, video_paths, records)
+    _, video_frame_map = extract_video_stills(cfg, video_paths, records, journal)
     media_items = build_media_items(cfg, image_paths, video_paths, video_frame_map)
     if not media_items and not any(journal.pending(k) or pending_ann(cfg, k) for k in ("clip", "face", "ocr")):
         report_stage_complete("Stage 3a/8 cached image metadata", 0, "images")

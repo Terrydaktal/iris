@@ -523,7 +523,25 @@ uv run embedimages /path/to/media --backend local --paddle-device cpu --easyocr-
 
 ## Resume Behavior
 
-The tool only processes unfinished stages:
+Resume by running the same command against the same database and collection.
+Keep the private `embedimages-status/work-*.sqlite3` files with LanceDB. The
+per-run status JSON is diagnostic, not a substitute for the journal.
+
+Iris checks the source digest, settings, per-frame database results and durable
+checkpoints before scheduling work. Verified identical copies share a frame
+plan. A missing JPEG alone does not require scene detection or inference.
+For example, if only one timestamp is missing OCR text, only that frame needs
+pixels. The video summary counts **scene scans** and **stills extracted**
+separately from the number of video identities checked.
+
+A crash can repeat work still in flight or not yet committed. Changed inputs,
+unverified history, invalid caches, incompatible settings and explicit reruns
+can require fresh processing. Changing the set of media can invalidate global
+matching results. A missing search table is reconstructed from stored records;
+text embeddings without a usable saved vector may need recomputing.
+
+Stage details:
+
 - Stages with no pending work print a completed count instead of silently disappearing from the run output
 - Interactive terminal output colors stage numbers yellow, stage names cyan, completed states green, warnings/skips/incomplete states orange, and errors red; colors are disabled when output is redirected or `NO_COLOR` is set
 - Stage 0 is startup: filesystem scan, LanceDB open/schema checks, DB row loading, DB row normalization, and legacy key migration checks
@@ -538,7 +556,7 @@ The tool only processes unfinished stages:
 - Stage 4a computes missing CLIP embeddings for images and video stills
 - Stage 4b syncs the CLIP ANN side table rows from changed records, or from all records when the table is missing/recreated or `--rerun-stage 4b` is used
 - Stage 4c builds or refreshes the CLIP ANN vector index after Stage 4b changes the side table
-- Stages 5a/5b shortlist the top 64 CLIP image-master candidates and verify them with SIFT/RANSAC
+- Stages 5a/5b checkpoint shortlists and SIFT/RANSAC results until the database update succeeds.
 - Existing `sift_match_checked=true` rows are treated as complete regardless of whether DINO or CLIP originally produced them
 - `--run-sift-master-match` processes unchecked SIFT masters; `--rerun-stage 5` explicitly recomputes completed SIFT checks with CLIP
 - Stage 6a runs face detection where `face_groups` are missing or outdated

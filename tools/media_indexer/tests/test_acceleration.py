@@ -156,6 +156,43 @@ def test_sift_parity():
     ]
 
 
+def test_only_verified_complete_videos_skip_missing_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv", ["embedimages", str(tmp_path), "--db-dir", str(tmp_path)]
+    )
+    cfg = main.parse_args()
+    path = tmp_path / "test.mp4"
+    name = main.scoped_file_name(cfg, path)
+    journal = SimpleNamespace(keys={name: "hash"}, untracked=set(), changed=set())
+    record = {
+        "is_video": True,
+        "video_frame_phashes": [{"timestamp_sec": 0.5, "phash_hex": "1" * 16}],
+        "clip_groups": [{"timestamp_sec": 0.5, "clip_embedding": [1]}],
+        "face_groups": [{"timestamp_sec": 0.5, "face_embeddings": []}],
+        "ocr_groups": [{"timestamp_sec": 0.5, "text_detected": False, "text": ""}],
+    }
+    extract = Mock(return_value=[])
+    monkeypatch.setattr(main, "extract_stills_for_video", extract)
+
+    def run():
+        extract.reset_mock()
+        main.extract_video_stills(cfg, [path], {name: record}, journal)
+        return extract.called
+
+    assert not run()
+    for names in (journal.untracked, journal.changed):
+        names.add(name)
+        assert run()
+        names.clear()
+    cfg.rerun_stages.add("3c")
+    assert run()
+    cfg.rerun_stages.clear()
+    record["ocr_groups"][0].update(text_detected=True, text=None)
+    assert run()
+    record["ocr_groups"][0].update(text="example", timestamp_sec=0.7)
+    assert run()
+
+
 def test_managed_local_paddle(monkeypatch, tmp_path):
     cfg = SimpleNamespace(
         paddle_device="gpu:0",
