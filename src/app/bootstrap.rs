@@ -8,7 +8,7 @@ fn get_socket_path() -> PathBuf {
 
 pub(crate) fn initial_window_size(path: &Path, start_on_home_page: bool) -> [f32; 2] {
     if !start_on_home_page && path.is_file() && !is_video_path(path) {
-        if let Ok((width, height)) = image::image_dimensions(path) {
+        if let Ok((width, height)) = viewer_assets::image_dimensions(path) {
             if width > 0 && height > 0 {
                 let scale = INITIAL_IMAGE_DISPLAY_HEIGHT / height as f32;
                 return [

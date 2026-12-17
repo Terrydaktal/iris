@@ -214,7 +214,7 @@ impl ImageViewer {
             self.current_dimensions = if is_video_path(inspect_path) {
                 "Video".to_string()
             } else {
-                match image::image_dimensions(inspect_path) {
+                match crate::app::viewer_assets::image_dimensions(inspect_path) {
                     Ok((w, h)) => format!("{}x{}", w, h),
                     Err(_) => "Unknown px".to_string(),
                 }
@@ -344,7 +344,7 @@ impl ImageViewer {
             } else {
                 path.clone()
             };
-            let result = image::open(&source)
+            let result = crate::app::viewer_assets::open_image(&source)
                 .map(|image| {
                     let preview = viewer_color_image_ref(&image);
                     crate::app::model::EditorSource {

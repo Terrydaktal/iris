@@ -44,7 +44,7 @@ pub(crate) fn format_size_and_modified(
 
 pub(crate) fn file_resolution_and_size(path: &Path) -> String {
     let size_modified = file_size_and_modified(path);
-    match image::image_dimensions(path) {
+    match super::viewer_assets::image_dimensions(path) {
         Ok((w, h)) => format!("{}x{} | {}", w, h, size_modified),
         Err(_) => size_modified,
     }

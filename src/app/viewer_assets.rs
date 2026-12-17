@@ -72,6 +72,22 @@ impl ViewerTexture {
     }
 }
 
+// Recovered files may have misleading extensions. Prefer the header, retaining
+// the extension as a fallback for formats without a recognizable signature.
+fn image_reader(
+    path: &Path,
+) -> std::io::Result<image::ImageReader<std::io::BufReader<std::fs::File>>> {
+    image::ImageReader::open(path)?.with_guessed_format()
+}
+
+pub(super) fn open_image(path: &Path) -> image::ImageResult<DynamicImage> {
+    image_reader(path)?.decode()
+}
+
+pub(super) fn image_dimensions(path: &Path) -> image::ImageResult<(u32, u32)> {
+    image_reader(path)?.into_dimensions()
+}
+
 pub(crate) struct ViewerPreview {
     pub(crate) image: egui::ColorImage,
     pub(crate) source_size: [u32; 2],
@@ -89,7 +105,7 @@ impl ViewerPreview {
             });
         }
         let _ = target_pixels;
-        image::open(path).map(Self::from_image)
+        open_image(path).map(Self::from_image)
     }
 
     pub(crate) fn from_image(image: DynamicImage) -> Self {
@@ -305,8 +321,7 @@ impl DetailDecoder {
     ) -> Result<egui::ColorImage, String> {
         if self.cached.as_ref().is_none_or(|(key, _)| key != source) {
             self.cached = None;
-            let mut reader =
-                image::ImageReader::open(&source.path).map_err(|err| err.to_string())?;
+            let mut reader = image_reader(&source.path).map_err(|err| err.to_string())?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(MAX_DETAIL_DECODE_BYTES);
             reader.limits(limits);
@@ -493,6 +508,49 @@ impl ViewerDetail {
 #[cfg(test)]
 mod detail_tests {
     use super::*;
+
+    fn check_image_source(path: &Path) {
+        assert_eq!(image_dimensions(path).unwrap(), (200, 200));
+        let image = open_image(path).unwrap();
+        let preview = ViewerPreview::open(path, 1200).unwrap();
+        assert_eq!(preview.source_size, [200, 200]);
+        assert_eq!(preview.image, viewer_color_image_ref(&image));
+
+        let source = DetailSource {
+            path: path.to_owned(),
+            revision: 0,
+            size: preview.source_size,
+        };
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let region = DetailRegion::for_view(bounds, source.size, 1.0, 4096);
+        let crop = DetailDecoder::default().crop(&source, region).unwrap();
+        assert_eq!(crop, preview.image);
+    }
+
+    #[test]
+    fn viewer_and_detail_prefer_file_header_over_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "iris-format-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        for (name, format) in [
+            ("recovered.jpg", image::ImageFormat::Png),
+            ("recovered.png", image::ImageFormat::Jpeg),
+        ] {
+            let path = dir.join(name);
+            DynamicImage::new_rgb8(200, 200)
+                .save_with_format(&path, format)
+                .unwrap();
+            check_image_source(&path);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn sampling_defaults_to_smooth_and_pixel_sharp_only_changes_native_enlargement() {

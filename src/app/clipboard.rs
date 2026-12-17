@@ -232,7 +232,7 @@ pub(crate) fn save_clipboard_image_to_temp(pasted_text: Option<&str>) -> Result<
 }
 
 pub(crate) fn copy_image_file_to_clipboard(path: &Path) -> Result<()> {
-    let img = image::open(path).with_context(|| {
+    let img = super::viewer_assets::open_image(path).with_context(|| {
         format!(
             "failed to open image for clipboard copy: {}",
             path.display()
