@@ -234,6 +234,7 @@ def process_packet(api, cfg, group, clients, parallel, stats, save, token):
             "clip",
             todo["clip"],
             client,
+            **({"next_worker":"face"} if todo["face"] and cfg.inference_profile=="bulk" else {}),
             precision="auto"
             if cfg.inference_profile == "bulk" and client.auto
             else "fp32",
