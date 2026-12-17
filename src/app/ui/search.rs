@@ -55,6 +55,12 @@ pub(crate) fn prepare_search_rows(
     for row in &mut rows {
         row.media_path = resolve_source_path(&roots, &row.file_name).ok();
     }
+    let pairs = crate::app::preview_store::paired();
+    rows.retain(|row| {
+        !row.media_path.as_ref().is_some_and(|path| {
+            pairs.get(path).is_some_and(|pair| pair.hides(path))
+        })
+    });
     if let Some(path) = source.and_then(|source| source.media_path.as_ref()) {
         rows.retain(|row| row.media_path.as_ref() != Some(path));
     }

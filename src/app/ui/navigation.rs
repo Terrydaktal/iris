@@ -332,7 +332,7 @@ impl ImageViewer {
         };
         let old_start_dir_norm = normalized_path_for_match(&old_start_dir);
 
-        let path_is_dir = known_is_dir.unwrap_or_else(|| path.is_dir());
+        let path_is_dir = known_is_dir.unwrap_or_else(|| path.is_dir() || crate::app::preview_store::offline_folder(&path));
         self.open_target = path.clone();
         self.open_target_is_dir = path_is_dir;
         self.zoom = 1.0;

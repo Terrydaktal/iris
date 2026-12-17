@@ -46,7 +46,7 @@ impl ImageViewer {
         let open_target_is_dir = if comparison_mode {
             false
         } else {
-            start_on_home_page || path.is_dir()
+            start_on_home_page || path.is_dir() || crate::app::preview_store::offline_folder(&path)
         };
         let pending_initial_window_size =
             (!start_on_home_page && path.is_file() && !is_video_path(&path)).then(|| {

@@ -608,6 +608,7 @@ fn run_advanced_clip(
     // Preserve CLIP order in the input and in the streamed replies, even when the helper
     // checks a few candidates in parallel.
     let mut batches = rows.chunks(REGION_BATCH);
+    let paired = crate::app::preview_store::paired();
     let mut selected = batches
         .next()
         .map(|batch| prepare(batch, matcher.as_mut()))
@@ -634,7 +635,8 @@ fn run_advanced_clip(
                     let group = (!candidate.is_video)
                         .then(|| sift.get(&candidate.file_name))
                         .flatten();
-                    if !seen_paths.contains(&path)
+                    if !paired.get(&path).is_some_and(|pair| pair.hides(&path))
+                        && !seen_paths.contains(&path)
                         && group.is_none_or(|group| !seen_groups.contains(group))
                     {
                         seen_paths.insert(path.clone());

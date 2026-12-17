@@ -58,28 +58,42 @@ pub(crate) fn scan_gallery(
     let mut paths = Vec::new();
     let mut batch = Vec::new();
     let mut last_publish = std::time::Instant::now();
-    collect_images_recursive_cancelable(
-        root,
-        &mut |path| {
-            batch.push(path.clone());
-            paths.push(path);
-            if paths.len() == 1 || batch.len() >= 1024 || last_publish.elapsed().as_millis() >= 16 {
-                if tx
-                    .send(ScanUpdate::Paths(std::mem::take(&mut batch)))
-                    .is_err()
-                {
-                    return false;
-                }
-                last_publish = std::time::Instant::now();
-                wake();
+    let links = super::preview_store::paired();
+    let offline = !root.is_dir();
+    let mut emit = |path: PathBuf| {
+        if links.get(&path).is_some_and(|pair| pair.hides(&path)) {
+            return true;
+        }
+        batch.push(path.clone());
+        paths.push(path);
+        if paths.len() == 1 || batch.len() >= 1024 || last_publish.elapsed().as_millis() >= 16 {
+            if tx
+                .send(ScanUpdate::Paths(std::mem::take(&mut batch)))
+                .is_err()
+            {
+                return false;
             }
-            true
-        },
-        &mut HashSet::new(),
-        token,
-        generation,
-        priority,
-    );
+            last_publish = std::time::Instant::now();
+            wake();
+        }
+        true
+    };
+    if offline {
+        for path in super::preview_store::offline_paths(root, -1) {
+            if token.load(Ordering::Relaxed) != generation || !emit(path) {
+                break;
+            }
+        }
+    } else {
+        collect_images_recursive_cancelable(
+            root,
+            &mut emit,
+            &mut HashSet::new(),
+            token,
+            generation,
+            priority,
+        );
+    }
     if token.load(Ordering::Relaxed) == generation {
         paths.sort_unstable_by(|a, b| b.cmp(a));
         let videos = paths
@@ -173,13 +187,17 @@ pub(crate) fn collect_images_recursive_cancelable(
 
 pub(crate) fn collect_flat_images(dir: &Path) -> Vec<PathBuf> {
     let mut collected = Vec::new();
+    let links = super::preview_store::paired();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.filter_map(|entry| entry.ok()) {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
-            if file_type.is_file() && is_supported_media_path(&path) {
+            if file_type.is_file()
+                && is_supported_media_path(&path)
+                && !links.get(&path).is_some_and(|pair| pair.hides(&path))
+            {
                 collected.push(path);
             }
         }

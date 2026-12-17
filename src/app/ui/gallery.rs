@@ -495,6 +495,10 @@ impl ImageViewer {
                                                     ui.painter().image(texture.id(), rect,
                                                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                                                         egui::Color32::WHITE);
+                                                    if self.thumbnail_loader.offline(path, item.timestamp_sec) {
+                                                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),20.)),3.,egui::Color32::from_black_alpha(200));
+                                                        ui.painter().text(rect.center_top()+egui::vec2(0.,3.),egui::Align2::CENTER_TOP,"Preview only",egui::FontId::proportional(12.),egui::Color32::WHITE);
+                                                    }
                                                 }
                                                 PreviewTile::Failed => {
                                                     ui.vertical_centered(|ui| {
