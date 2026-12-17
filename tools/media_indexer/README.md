@@ -20,6 +20,28 @@ ending in `_thumb` or a similar pHash is not enough. The scanner retains the
 file identities. If the cache is unavailable or the original is missing, the
 preview remains eligible. This does not purge old embeddings or delete files.
 
+## Local GPU acceleration
+
+`--accelerator auto` (default) probes CUDA on the scanning computer. Use
+`--accelerator cuda` to require that probe to succeed, or `--accelerator cpu` to
+disable local preprocessing acceleration without changing model placement.
+The indexer reports which paths run and when an operation falls back to CPU.
+
+- NVIDIA NVDEC through PyAV accelerates video sampling, scene decoding and
+  still extraction. PySceneDetect still scores scene changes on CPU. Unsupported
+  codecs, rotations, uncertain seeks or incomplete hardware reads retry via OpenCV.
+- CUDA batches image and still DCT hashes, cross-media Hamming comparisons
+  and large SIFT descriptor comparisons. Small jobs, near-tied DCT coefficients
+  and GPU resource failures use the CPU implementation.
+- Filesystem scans, SHA-256 verification, metadata, image resizing, incremental
+  duplicate grouping, SIFT feature detection, RANSAC, and database and ANN
+  maintenance remain on the CPU. Remote devices are scheduled by aimgr.
+
+Changing acceleration alone does **not** invalidate the identity journal. With
+the same digest and processing profile, videos with complete, timestamp-aligned
+frame hashes, CLIP, face and OCR results do not need the JPEG cache to resume.
+Use `--rerun-stage 2` only if you intend to regenerate those stills.
+
 ## Select the inference backend
 
 Run from this directory. Keep the same input directory, collection ID and
@@ -152,15 +174,15 @@ the image stages together; the backend controls device selection.
 | `0f` | Normalize rows | Python schema normalization into the in-memory record map |
 | `0g` | Check legacy keys | Filesystem-to-database key comparison |
 | `0h` | Migrate legacy keys | LanceDB row delete/upsert migration |
-| `1a` | Hash videos | Iris custom VideoHash: OpenCV `VideoCapture`, up to 16 evenly spaced frames, a custom 64-bit DCT pHash per frame, then per-bit majority vote |
+| `1a` | Hash videos | NVDEC or OpenCV, up to 16 evenly spaced frames, a custom 64-bit DCT pHash per frame, then per-bit majority vote |
 | `1b` | Apply video duplicate groups | Hamming-distance BK-tree; default duplicate threshold `80%` |
-| `2` | Extract video stills | PySceneDetect `ContentDetector` using the OpenCV backend; defaults: threshold `27`, minimum scene length `15`, scene-midpoint JPEGs, maximum `100` stills per video |
+| `2` | Extract video stills | PySceneDetect `ContentDetector` with NVDEC or OpenCV; defaults: threshold `27`, minimum scene length `15`, scene-midpoint JPEGs, maximum `100` stills per video |
 | `3a` | Cache image metadata | Filesystem stat plus Pillow dimensions |
 | `3b` | Hash images | Iris custom OpenCV 64-bit DCT pHash: grayscale, `32x32`, DCT, median threshold over the low-frequency `8x8` block |
 | `3c` | Hash video stills | The same custom 64-bit DCT pHash used by Stage `3b` |
 | `3d` | Apply image pHash groups | Hamming-distance BK-tree; default threshold `95%`; prefers the highest-resolution image as group master |
-| `3e` | Match images to video frames | BK-tree comparison of image pHashes against extracted-video-still pHashes; default threshold `95%` |
-| `3f` | Match video frames to images | Reverse BK-tree comparison using the same pHashes and cross-media threshold |
+| `3e` | Match images to video frames | CUDA Hamming search or CPU BK-tree over still pHashes; default threshold `95%` |
+| `3f` | Match video frames to images | Reverse search using the same pHashes and cross-media threshold |
 | `4a` | Embed images and video stills | OpenCLIP `model.encode_image` on CUDA; default model `hf-hub:timm/ViT-L-16-SigLIP2-384`; output vectors are mean-pooled when needed and L2-normalized; default batch size `8` |
 | `4b` | Build/delete CLIP/SigLIP2 ANN rows | LanceDB side-table sync for changed rows, or a full rebuild when the ANN table is missing/recreated |
 | `4c` | Build/finalize the CLIP/SigLIP2 ANN index | LanceDB `IVF_HNSW_SQ` vector index with cosine distance |
@@ -354,18 +376,26 @@ search. Rebuild it with:
 UV_CACHE_DIR="/data/.cache/uv" uv run python tools/export_clip_text_onnx.py --out-dir models/clip-text
 ```
 
-## GPU Paddle Runtime
+## GPU Paddle with aimgr or local inference
 
-`paddleocr` does not install the PaddlePaddle runtime itself. This project pins `paddlepaddle-gpu` to Paddle's CUDA 13 index, so `uv run`/`uv sync` installs it automatically. To force installation before a long run:
+The current aimgr Paddle worker and the main Python environment use CPU
+Paddle. For NVIDIA CUDA 13, use the isolated project so Paddle's CUDA libraries
+do not replace PyTorch's. Run from `tools/media_indexer`:
 
 ```bash
-UV_CACHE_DIR="/data/.cache/uv" uv sync
+uv sync --locked --project paddle_cuda
+uv run embedimages /path/to/media --db-dir /path/to/lancedb --collection-id photos --backend aimgr --accelerator cuda --local-paddle
 ```
 
-Verify it:
+`--local-paddle` runs only detection locally, including in the managed batch
+pipeline. English recognition still runs through aimgr. This option does not
+provide regions for `--region-ocr`. With `--backend local`, the isolated runtime
+is selected automatically when installed. Use `--paddle-python` to select
+another worker interpreter or `--paddle-device cpu` for local CPU detection.
+Verify the isolated runtime:
 
 ```bash
-UV_CACHE_DIR="/data/.cache/uv" uv run python -c "import paddle; print(paddle.__version__); print(paddle.device.cuda.device_count())"
+uv run --project paddle_cuda python -c "import paddle; print(paddle.__version__); print(paddle.device.cuda.device_count())"
 ```
 
 Add multiple folders into the same DB by using different collection ids:
@@ -488,7 +518,7 @@ UV_CACHE_DIR="/data/.cache/uv" uv run embedimages /path/to/media --easyocr-max-s
 If Paddle's CUDA runtime conflicts with PyTorch CUDA, keep Paddle text detection on CPU while EasyOCR still uses CUDA:
 
 ```bash
-UV_CACHE_DIR="/data/.cache/uv" uv run embedimages /path/to/media --paddle-device cpu --easyocr-device cuda --ocr-text-device cuda
+uv run embedimages /path/to/media --backend local --paddle-device cpu --easyocr-device cuda --ocr-text-device cuda
 ```
 
 ## Resume Behavior

@@ -74,6 +74,7 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 import coherence_client as remote
+import acceleration
 
 if hasattr(cv2, "setLogLevel"):
     cv2.setLogLevel(0)
@@ -280,6 +281,7 @@ class AppConfig:
     prefetch: int = 4
     model_revision: str = "v1"
     source_digests: dict | None = None
+    accelerator: str = "auto"
     local_paddle: bool = False
     journal: Any = field(default=None, repr=False, compare=False)
 
@@ -497,6 +499,7 @@ def status_configuration(cfg: AppConfig) -> dict[str, Any]:
         "paddle_ocr_max_side": cfg.paddle_ocr_max_side,
         "skip_paddle_ocr": cfg.skip_paddle_ocr,
         "hash_workers": cfg.hash_workers,
+        "accelerator": cfg.accelerator,
         "local_paddle": cfg.local_paddle,
         "face_timeout_seconds": cfg.face_timeout_seconds,
         "face_det_size": cfg.face_det_size,
@@ -778,6 +781,10 @@ class HammingBkTree:
         results.sort(key=lambda entry: (entry[1], entry[0]))
         return results
 
+    def search(self, queries, limit):
+        for value in queries:
+            yield self.find_all(value, max_distance=limit)
+
 
 def default_collection_id(input_dir: Path) -> str:
     root = input_dir.resolve().as_posix()
@@ -806,6 +813,8 @@ def parse_args() -> AppConfig:
         )
     )
     parser.add_argument("input_dir", type=Path, help="Directory to scan for media.")
+    parser.add_argument("--accelerator", choices=("auto", "cpu", "cuda"), default="auto",
+                        help="Local video decode, perceptual hashing and matching; independent of aimgr inference.")
     parser.add_argument("--local-paddle", action="store_true",
                         help="Use the local Paddle worker alongside aimgr (defaults to the isolated CUDA environment).")
     parser.add_argument("--media-manifest",action="append",type=Path,default=[],help="Index only listed, hash-verified files (repeatable)")
@@ -1222,7 +1231,7 @@ def parse_args() -> AppConfig:
         elif args.local_paddle:
             parser.error("Run uv sync --project paddle_cuda or supply --paddle-python for --local-paddle")
     return AppConfig(
-        local_paddle=args.local_paddle,
+        accelerator=args.accelerator, local_paddle=args.local_paddle,
         media_manifest=tuple(args.media_manifest), migration_ledger=args.migration_ledger, verify_content=args.verify_content,
         hash_order=args.hash_order,
         region_ocr=args.region_ocr,inference_profile=args.inference_profile,
@@ -1297,10 +1306,10 @@ def should_rerun_stage(cfg: AppConfig, stage: str) -> bool:
     return "all" in cfg.rerun_stages or stage in cfg.rerun_stages or parent in cfg.rerun_stages
 
 
-def ensure_gpu() -> None:
+def ensure_gpu(*, require_faces=True) -> None:
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "CUDA is required but unavailable. This tool enforces GPU processing. "
+            "CUDA was requested but is unavailable. "
             f"torch={torch.__version__}, torch.cuda={torch.version.cuda}"
         )
 
@@ -1315,7 +1324,7 @@ def ensure_gpu() -> None:
             f"torch={torch.__version__}, torch.cuda={torch.version.cuda}"
         ) from exc
 
-    if "CUDAExecutionProvider" not in _ort_providers():
+    if require_faces and "CUDAExecutionProvider" not in _ort_providers():
         raise RuntimeError(
             "onnxruntime-gpu CUDAExecutionProvider is unavailable. "
             "InsightFace/ArcFace require GPU execution."
@@ -1790,10 +1799,13 @@ def normalize_cross_media_matches(value: Any) -> list[dict[str, Any]] | None:
     return normalized_list
 
 
-def frame_to_phash_bits(frame: np.ndarray) -> int:
+def phash_thumbnail(frame: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    resized = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
-    dct = cv2.dct(resized)
+    return cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+
+
+def thumbnail_bits(resized: np.ndarray) -> int:
+    dct = cv2.dct(resized.astype(np.float32))
     low = dct[:8, :8].flatten()
     median = float(np.median(low[1:]))
     bits = 0
@@ -1802,19 +1814,23 @@ def frame_to_phash_bits(frame: np.ndarray) -> int:
     return bits
 
 
+def frame_to_phash_bits(frame: np.ndarray) -> int:
+    return thumbnail_bits(phash_thumbnail(frame))
+
+
+def prepare_phash(path):
+    return phash_thumbnail(read_image_bgr(path))
+
+
 def compute_phash_hex(image_path: Path) -> str:
     frame = read_image_bgr(image_path)
     bits = frame_to_phash_bits(frame)
     return f"{bits:016x}"
 
 
-def compute_video_hash_hex(video_path: Path, max_samples: int = 16) -> str:
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video for hashing: {video_path}")
-
-    frame_hashes: list[int] = []
-    try:
+def compute_video_hash_hex(video_path: Path, max_samples: int = 16, cfg=None) -> str:
+    def sample(cap, decoder):
+        frame_hashes: list[int] = []
         frame_count_raw = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         frame_count = max(0, frame_count_raw)
         sample_count = max(1, min(int(max_samples), frame_count if frame_count > 0 else int(max_samples)))
@@ -1822,6 +1838,9 @@ def compute_video_hash_hex(video_path: Path, max_samples: int = 16) -> str:
         if frame_count > 0:
             indices = sorted(set(np.linspace(0, frame_count - 1, num=sample_count, dtype=int).tolist()))
             for frame_idx in indices:
+                if decoder:
+                    frame_hashes.append(frame_to_phash_bits(decoder.sample(frame_idx)))
+                    continue
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
                 ok, frame = cap.read()
                 if not ok or frame is None:
@@ -1829,13 +1848,18 @@ def compute_video_hash_hex(video_path: Path, max_samples: int = 16) -> str:
                 frame_hashes.append(frame_to_phash_bits(frame))
         else:
             while len(frame_hashes) < sample_count:
-                ok, frame = cap.read()
+                if decoder:
+                    if not decoder.grab():
+                        break
+                    ok, frame = decoder.retrieve()
+                else:
+                    ok, frame = cap.read()
                 if not ok or frame is None:
                     break
                 frame_hashes.append(frame_to_phash_bits(frame))
-    finally:
-        cap.release()
+        return frame_hashes
 
+    frame_hashes = acceleration.video_operation(video_path, cfg, sample)
     if not frame_hashes:
         raise RuntimeError(f"Video hash failed: no decodable frames in {video_path}")
 
@@ -2210,6 +2234,7 @@ def run_hash_gate_for_items(
     force_hash: bool = False,
     force_apply: bool = False,
     source_digests=None,
+    batch_phash: bool = False,
     journal=None,
 ) -> set[str]:
     if not items:
@@ -2239,6 +2264,7 @@ def run_hash_gate_for_items(
     cached_hashes = {}
     hashing = {}
     copies = {}
+    image_jobs = []
     kind = "video" if is_video_items else "image"
     if source_digests and not force_hash:
         for item in items:
@@ -2286,7 +2312,17 @@ def run_hash_gate_for_items(
                     copies[item.file_name] = hashing[digest]
                     continue
                 hashing[digest] = item.file_name
-            futures[executor.submit(compute_item_hash, item, hash_func)] = item
+            if batch_phash:
+                image_jobs.append((item.file_name, item.source_path))
+            else:
+                futures[executor.submit(compute_item_hash, item, hash_func)] = item
+
+        if image_jobs:
+            results = acceleration.phash_batches(executor, image_jobs, prepare_phash, thumbnail_bits, True)
+            for name, value, error in progress(results, desc=stage_label, unit="file", total=len(image_jobs)):
+                hash_results[name] = (value, error)
+                if journal and value:
+                    journal.save_hash(name, kind, value)
         if futures:
             for future in progress(
                 as_completed(futures),
@@ -2468,6 +2504,7 @@ def run_phash_gate_stage(
         similarity_pct=cfg.phash_skip_similarity_pct,
         stage_label="Stage 3b/8 pHash images",
         hash_func=lambda item: compute_phash_hex(item.source_path),
+        batch_phash=acceleration.enabled(cfg),
         journal=getattr(cfg, "journal", None),
         hash_workers=cfg.hash_workers,
         apply_stage_label="Stage 3d/8 apply image pHash groups",
@@ -2645,7 +2682,7 @@ def run_video_hash_gate_stage(
         is_video_items=True,
         similarity_pct=cfg.video_hash_skip_similarity_pct,
         stage_label="Stage 1a/8 VideoHash (videos)",
-        hash_func=lambda item: compute_video_hash_hex(item.source_path),
+        hash_func=lambda item: compute_video_hash_hex(item.source_path, cfg=cfg),
         journal=getattr(cfg, "journal", None),
         hash_workers=cfg.hash_workers,
         apply_stage_label="Stage 1b/8 VideoHash apply",
@@ -4254,19 +4291,21 @@ def select_pruned_timestamps(timestamps: list[float], max_count: int) -> list[fl
 
 
 def detect_scene_timestamps(video_path: Path, cfg: AppConfig) -> list[float]:
-    from scenedetect import SceneManager, open_video
+    from scenedetect import SceneManager
+    from scenedetect.backends.opencv import VideoCaptureAdapter
     from scenedetect.detectors import ContentDetector
 
-    video = open_video(str(video_path), backend="opencv")
-    manager = SceneManager()
-    manager.add_detector(
-        ContentDetector(
-            threshold=cfg.scene_threshold,
-            min_scene_len=cfg.scene_min_scene_len,
-        )
-    )
-    manager.detect_scenes(video=video, show_progress=False)
-    scene_list = manager.get_scene_list(start_in_scene=True)
+    def detect(cap, decoder):
+        manager = SceneManager()
+        manager.add_detector(ContentDetector(
+            threshold=cfg.scene_threshold, min_scene_len=cfg.scene_min_scene_len,
+        ))
+        count = manager.detect_scenes(video=VideoCaptureAdapter(decoder or cap), show_progress=False)
+        if decoder and (not count or (decoder.stream.frames and count != decoder.stream.frames)):
+            raise ValueError("Incomplete hardware decode")
+        return manager.get_scene_list(start_in_scene=True)
+
+    scene_list = acceleration.video_operation(video_path, cfg, detect)
     timestamps: list[float] = []
     for start, end in scene_list:
         start_sec = float(start.get_seconds())
@@ -4591,8 +4630,9 @@ def record_cross_media_entry(
 
 def build_video_frame_hash_index(
     records: dict[str, dict[str, Any]],
-) -> tuple[HammingBkTree, dict[str, VideoFrameHashRef]]:
-    tree = HammingBkTree()
+    cfg=None,
+) -> tuple[HammingBkTree | acceleration.HashSearch, dict[str, VideoFrameHashRef]]:
+    tree = acceleration.HashSearch(HammingBkTree) if acceleration.enabled(cfg) else HammingBkTree()
     refs_by_key: dict[str, VideoFrameHashRef] = {}
     counter = 0
     for file_name, record in records.items():
@@ -4671,20 +4711,15 @@ def run_video_frame_phash_stage(
     )
     failed_frame_count = 0
     with ThreadPoolExecutor(max_workers=max(1, cfg.hash_workers)) as executor:
-        futures = {
-            executor.submit(compute_phash_hex, frame_ref.image_path): (file_name, frame_ref)
-            for file_name, frame_ref in pending_frame_hashes
-        }
-        for future in progress(
-            as_completed(futures),
+        jobs = ((entry, entry[1].image_path) for entry in pending_frame_hashes)
+        results = acceleration.phash_batches(executor, jobs, prepare_phash, thumbnail_bits, acceleration.enabled(cfg))
+        for (file_name, frame_ref), phash_hex, exc in progress(
+            results,
             desc="Stage 3c/8 pHash video stills",
             unit="frame",
-            total=len(futures),
+            total=len(pending_frame_hashes),
         ):
-            file_name, frame_ref = futures[future]
-            try:
-                phash_hex = future.result()
-            except Exception as exc:
+            if exc is not None:
                 failed_frame_count += 1
                 print_error(f"[video-frame-phash] failed: {file_name}: {frame_ref.image_path}: {exc}")
                 continue
@@ -4796,7 +4831,7 @@ def run_cross_media_match_stage(
         }
         report_stage_complete("Stage 3e/8 image↔video frame match", len(image_paths), "images")
     else:
-        video_tree, video_refs_by_key = build_video_frame_hash_index(records)
+        video_tree, video_refs_by_key = build_video_frame_hash_index(records, cfg)
         desired_by_file = {file_name: [] for file_name in current_files}
         write_status(
             cfg,
@@ -4804,16 +4839,19 @@ def run_cross_media_match_stage(
             state="running",
             image_total=len(image_paths),
         )
-        for image_path in progress(image_paths, desc="Stage 3e/8 image↔video frame match", unit="image"):
-            file_name = scoped_file_name(cfg, image_path)
-            record = records.get(file_name)
-            if not record:
-                continue
-            phash_hex = normalize_phash_hex(record.get("phash_hex"))
-            if phash_hex is None:
-                continue
+        image_queries = []
+        for path in image_paths:
+            name = scoped_file_name(cfg, path)
+            phash = normalize_phash_hex(records.get(name, {}).get("phash_hex"))
+            if phash:
+                image_queries.append((name, int(phash, 16)))
+        results = video_tree.search((value for _, value in image_queries), max_distance)
+        for (file_name, _), matches_for_image in progress(
+            zip(image_queries, results, strict=True), total=len(image_queries),
+            desc="Stage 3e/8 image↔video frame match", unit="image",
+        ):
             per_video_best: dict[str, dict[str, Any]] = {}
-            for ref_key, distance in video_tree.find_all(int(phash_hex, 16), max_distance=max_distance):
+            for ref_key, distance in matches_for_image:
                 ref = video_refs_by_key.get(ref_key)
                 if ref is None:
                     continue
@@ -4863,7 +4901,7 @@ def run_cross_media_match_stage(
             for video_path in video_paths
         }
 
-        image_tree = HammingBkTree()
+        image_tree = acceleration.HashSearch(HammingBkTree) if acceleration.enabled(cfg) else HammingBkTree()
         for file_name, record in records.items():
             if bool(record.get("is_video")):
                 continue
@@ -4878,15 +4916,18 @@ def run_cross_media_match_stage(
             state="running",
             video_total=len(video_paths),
         )
+        queries = (
+            int(group["phash_hex"], 16)
+            for video_path in video_paths
+            for group in current_video_hash_groups[scoped_file_name(cfg, video_path)]
+        )
+        results = image_tree.search(queries, max_distance)
         for video_path in progress(video_paths, desc="Stage 3f/8 video frame↔image match", unit="video"):
             file_name = scoped_file_name(cfg, video_path)
             frame_hash_groups = current_video_hash_groups.get(file_name) or []
             per_image_best: dict[str, dict[str, Any]] = {}
-            for group in frame_hash_groups:
-                phash_hex = normalize_phash_hex(group.get("phash_hex"))
-                if phash_hex is None:
-                    continue
-                for image_file_name, distance in image_tree.find_all(int(phash_hex, 16), max_distance=max_distance):
+            for _ in frame_hash_groups:
+                for image_file_name, distance in next(results):
                     if image_file_name == file_name:
                         continue
                     similarity_pct = round(float((64 - distance) * 100.0 / 64.0), 3)
@@ -5090,15 +5131,7 @@ def sift_match_pair(
             "accepted": False,
         }
 
-    matcher = cv2.BFMatcher(cv2.NORM_L2)
-    knn = matcher.knnMatch(descriptors_a, descriptors_b, k=2)
-    good_matches: list[Any] = []
-    for pair in knn:
-        if len(pair) < 2:
-            continue
-        m, n = pair
-        if m.distance < cfg.sift_min_ratio * n.distance:
-            good_matches.append(m)
+    good_matches = acceleration.sift_matches(cfg, descriptors_a, descriptors_b)
     if len(good_matches) > cfg.sift_max_ransac_matches:
         good_matches.sort(key=lambda match: match.distance)
         good_matches = good_matches[: cfg.sift_max_ransac_matches]
@@ -6075,6 +6108,16 @@ def run_index(cfg,journal):
     import index_journal
     import managed_pipeline
     api=sys.modules[__name__]
+    if cfg.accelerator != "cpu":
+        try:
+            ensure_gpu(require_faces=False)
+            cfg.accelerator = "cuda"
+        except RuntimeError as exc:
+            if cfg.accelerator == "cuda":
+                raise
+            print_info(f"[accelerator] {exc} Falling back to CPU preprocessing.")
+            cfg.accelerator = "cpu"
+    print_info(f"Local video, pHash and matching: {cfg.accelerator} (CPU fallback for unsupported work)")
     if cfg.backend in ("aimgr", "coherence"):
         print_info(f"Inference: aimgr via {cfg.host}:{cfg.coherence_port} (device managed by gateway)")
     if not cfg.input_dir.exists() or not cfg.input_dir.is_dir():
