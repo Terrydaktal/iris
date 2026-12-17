@@ -1076,7 +1076,7 @@ impl eframe::App for ImageViewer {
         }
         panel.show(ctx, |ui| {
             if self.image_editor.is_some() {
-                self.show_image_editor(ui, ctx);
+                self.show_image_editor(ui, ctx, frame_scroll_delta);
             } else if self.show_grid {
                 self.show_grid_view(ui, ctx);
                 if ctx.is_popup_open() {
@@ -1437,12 +1437,6 @@ impl eframe::App for ImageViewer {
                                 });
                         });
                     } else {
-                        // Calculate image rect
-                        let base_size = rect.size();
-                        let draw_size = base_size * self.zoom;
-                        let draw_pos = rect.center() + self.offset - draw_size / 2.0;
-                        let draw_rect = egui::Rect::from_min_size(draw_pos, draw_size);
-
                         let viewer_texture = self.request_viewer_texture(&resolved_path, ctx);
                         if let Some(texture) = viewer_texture {
                             let source_size = self
@@ -1453,14 +1447,11 @@ impl eframe::App for ImageViewer {
                             let texture_size =
                                 egui::vec2(source_size[0] as f32, source_size[1] as f32);
                             let angle = self.viewer_rotation_degrees.to_radians();
-                            let rotated_texture_size =
-                                Self::rotated_bounding_size(texture_size, angle);
-                            let fit_scale = (draw_rect.width() / rotated_texture_size.x)
-                                .min(draw_rect.height() / rotated_texture_size.y);
-                            let image_rect = egui::Rect::from_center_size(
-                                draw_rect.center(),
-                                texture_size * fit_scale,
-                            );
+                            let image_rect = ImageViewState {
+                                zoom: self.zoom,
+                                offset: self.offset,
+                            }
+                            .image_rect(rect, texture_size, angle);
                             let revision = self
                                 .viewer_texture_revisions
                                 .get(&resolved_path)
@@ -1508,7 +1499,7 @@ impl eframe::App for ImageViewer {
                             }
                         } else {
                             ui.painter().text(
-                                draw_rect.center(),
+                                rect.center() + self.offset,
                                 egui::Align2::CENTER_CENTER,
                                 if self.viewer_texture_failed.contains(&resolved_path) {
                                     "Unable to load image"

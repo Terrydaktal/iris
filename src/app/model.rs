@@ -484,6 +484,8 @@ pub(crate) struct ImageEditor {
     pub(crate) texture: egui::TextureHandle,
     pub(crate) ink: super::editor_ink::EditorInk,
     pub(crate) rotation_degrees: f32,
+    pub(crate) view: ImageViewState,
+    pub(crate) use_viewer_viewport: bool,
     pub(crate) crop_min: egui::Pos2,
     pub(crate) crop_max: egui::Pos2,
     pub(crate) crop_drag_mode: Option<CropDragMode>,

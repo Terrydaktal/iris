@@ -3,6 +3,22 @@ use super::*;
 impl ImageViewState {
     pub(crate) const MIN_ZOOM: f32 = 0.05;
     pub(crate) const MAX_ZOOM: f32 = 256.0;
+    const FIT: Self = Self {
+        zoom: 1.0,
+        offset: egui::Vec2::ZERO,
+    };
+
+    pub(crate) fn image_rect(
+        self,
+        viewport: egui::Rect,
+        source_size: egui::Vec2,
+        angle: f32,
+    ) -> egui::Rect {
+        let bounds = ImageViewer::rotated_bounding_size(source_size, angle);
+        let size = viewport.size() * self.zoom;
+        let scale = (size.x / bounds.x).min(size.y / bounds.y);
+        egui::Rect::from_center_size(viewport.center() + self.offset, source_size * scale)
+    }
 
     pub(crate) fn zoom_at(&mut self, zoom_factor: f32, anchor: egui::Vec2) -> bool {
         let zoom = (self.zoom * zoom_factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
@@ -361,6 +377,15 @@ impl ImageViewer {
                     preview,
                     ..
                 } = source;
+                let use_viewer_viewport = !self.show_grid && self.compare_target.is_none();
+                let view = if use_viewer_viewport {
+                    ImageViewState {
+                        zoom: self.zoom,
+                        offset: self.offset,
+                    }
+                } else {
+                    ImageViewState::FIT
+                };
                 self.image_editor = Some(ImageEditor {
                     texture: ctx.load_texture(
                         "image_editor_preview",
@@ -371,6 +396,8 @@ impl ImageViewer {
                     image,
                     ink: Default::default(),
                     rotation_degrees: viewer_rotation,
+                    view,
+                    use_viewer_viewport,
                     crop_min: egui::pos2(0.0, 0.0),
                     crop_max: egui::pos2(1.0, 1.0),
                     crop_drag_mode: None,
@@ -644,10 +671,17 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
-    pub(crate) fn show_image_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(crate) fn show_image_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        scroll_delta: f32,
+    ) {
         let Some(mut editor) = self.image_editor.take() else {
             return;
         };
+        // Match the viewer's canvas before the editor toolbar reserves any space.
+        let viewer_viewport = ui.available_rect_before_wrap();
         let mut close_editor = false;
         let editor_for_ui = &mut editor;
         egui::Frame::NONE
@@ -688,6 +722,13 @@ impl ImageViewer {
                         }
                     }
                     ui.separator();
+                    if ui
+                        .button("Fit view")
+                        .on_hover_text("Reset zoom and pan (middle-click). Scroll to zoom; middle-drag to pan.")
+                        .clicked()
+                    {
+                        editor_for_ui.view = ImageViewState::FIT;
+                    }
                     if ui.button("Save in place").clicked() {
                         match Self::save_editor_image(
                             editor_for_ui,
@@ -731,26 +772,75 @@ impl ImageViewer {
                     ui.label(&editor_for_ui.status);
                 }
 
-                let available = ui.available_size();
+                let (workspace, _) =
+                    ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                let (view_rect, canvas) = if editor_for_ui.use_viewer_viewport {
+                    // The toolbar clips the image but does not move or rescale it.
+                    let canvas = egui::Rect::from_min_max(
+                        egui::pos2(viewer_viewport.left(), workspace.top()),
+                        viewer_viewport.max,
+                    );
+                    (viewer_viewport, canvas)
+                } else {
+                    (workspace, workspace)
+                };
+                if !canvas.is_positive() {
+                    return;
+                }
+
+                let primary = egui::PointerButton::Primary;
+                let middle = egui::PointerButton::Middle;
+                let panning = ui.input(|input| {
+                    let pointer = &input.pointer;
+                    let can_navigate = !pointer.button_down(primary);
+                    if can_navigate
+                        && pointer.button_down(middle)
+                        && let Some(origin) = pointer.press_origin().filter(|&pos| canvas.contains(pos))
+                    {
+                        let delta = if pointer.button_pressed(middle) {
+                            pointer.interact_pos().map_or(egui::Vec2::ZERO, |pos| pos - origin)
+                        } else {
+                            pointer.delta()
+                        };
+                        editor_for_ui.view.offset += delta;
+                        return true;
+                    }
+                    if can_navigate
+                        && pointer.button_clicked(middle)
+                        && pointer.interact_pos().is_some_and(|pos| canvas.contains(pos))
+                    {
+                        editor_for_ui.view = ImageViewState::FIT;
+                        return false;
+                    }
+                    if can_navigate
+                        && scroll_delta != 0.0
+                        && let Some(pos) = pointer.hover_pos().filter(|&pos| canvas.contains(pos))
+                    {
+                        editor_for_ui.view.zoom_at(
+                            (scroll_delta / 200.0).exp(),
+                            pos - view_rect.center(),
+                        );
+                    }
+                    false
+                });
+                if panning {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+
                 let source_size = egui::vec2(
                     editor_for_ui.image.width() as f32,
                     editor_for_ui.image.height() as f32,
                 );
                 let angle = editor_for_ui.rotation_degrees.to_radians();
-                let rotated_source_size = Self::rotated_bounding_size(source_size, angle);
-                let fit_scale = (available.x / rotated_source_size.x.max(1.0))
-                    .min(available.y / rotated_source_size.y.max(1.0));
-                if fit_scale <= 0.0 {
-                    return;
-                }
-                let draw_size = source_size * fit_scale;
-                let rotated_draw_size = rotated_source_size * fit_scale;
-                let (viewport_rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-                let image_rect = egui::Rect::from_center_size(viewport_rect.center(), draw_size);
-                let rotated_bounds =
-                    egui::Rect::from_center_size(viewport_rect.center(), rotated_draw_size);
+                let image_rect = editor_for_ui.view.image_rect(view_rect, source_size, angle);
+                let fit_scale = image_rect.width() / source_size.x;
+                let rotated_bounds = egui::Rect::from_center_size(
+                    image_rect.center(),
+                    Self::rotated_bounding_size(image_rect.size(), angle),
+                );
+                let painter = ui.painter().with_clip_rect(canvas);
                 let crop_response = ui.interact(
-                    rotated_bounds.expand(12.0),
+                    rotated_bounds.expand(12.0).intersect(canvas),
                     ui.make_persistent_id("embedded_image_crop"),
                     egui::Sense::click_and_drag(),
                 );
@@ -788,7 +878,7 @@ impl ImageViewer {
                             for vertex in &mut mesh.vertices {
                                 vertex.pos = rotate_point(vertex.pos);
                             }
-                            ui.painter().add(egui::Shape::mesh(mesh));
+                            painter.add(egui::Shape::mesh(mesh));
                         }
                     };
                 paint_image_region(
@@ -807,7 +897,7 @@ impl ImageViewer {
                 }
 
                 let handle_distance = 14.0;
-                if crop_response.hovered() {
+                if !panning && crop_response.hovered() {
                     if let Some(pointer) = ctx.pointer_hover_pos() {
                         let pointer = Self::rotate_point(pointer, image_rect.center(), -angle);
                         let near_left = (pointer.x - crop_rect.left()).abs() <= handle_distance;
@@ -834,7 +924,7 @@ impl ImageViewer {
                         ctx.set_cursor_icon(cursor);
                     }
                 }
-                if crop_response.drag_started() {
+                if crop_response.drag_started_by(primary) {
                     if let Some(pointer) = crop_response.interact_pointer_pos() {
                         let unrotated_pointer =
                             Self::rotate_point(pointer, image_rect.center(), -angle);
@@ -876,7 +966,7 @@ impl ImageViewer {
                         editor_for_ui.crop_drag_initial_max = editor_for_ui.crop_max;
                     }
                 }
-                if crop_response.dragged() {
+                if crop_response.dragged_by(primary) {
                     if let (Some(mode), Some(pointer)) =
                         (editor_for_ui.crop_drag_mode, crop_response.interact_pointer_pos())
                     {
@@ -929,7 +1019,7 @@ impl ImageViewer {
                         }
                     }
                 }
-                if crop_response.drag_stopped() {
+                if crop_response.drag_stopped_by(primary) {
                     editor_for_ui.crop_drag_mode = None;
                 }
                 let crop_points = [
@@ -940,7 +1030,7 @@ impl ImageViewer {
                 ]
                 .map(rotate_point);
                 for edge in 0..4 {
-                    ui.painter().line_segment(
+                    painter.line_segment(
                         [crop_points[edge], crop_points[(edge + 1) % 4]],
                         egui::Stroke::new(2.0, egui::Color32::WHITE),
                     );
@@ -956,8 +1046,8 @@ impl ImageViewer {
                     egui::pos2(crop_rect.right(), crop_rect.center().y),
                 ] {
                     let handle = rotate_point(handle);
-                    ui.painter().circle_filled(handle, 5.0, egui::Color32::WHITE);
-                    ui.painter().circle_stroke(
+                    painter.circle_filled(handle, 5.0, egui::Color32::WHITE);
+                    painter.circle_stroke(
                         handle,
                         5.0,
                         egui::Stroke::new(1.0, egui::Color32::BLACK),
