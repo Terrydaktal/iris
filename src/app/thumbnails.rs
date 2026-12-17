@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+mod fast;
 
 const IMAGE_WORKERS: usize = 4;
 const VIDEO_WORKERS: usize = 1;
@@ -317,6 +318,7 @@ pub(crate) enum PreviewTile {
 }
 
 pub(crate) struct ThumbnailLoader {
+    fast: fast::FastLane,
     queue: ThumbnailQueue,
     motion: GalleryMotion,
     quick_start: bool,
@@ -340,6 +342,7 @@ impl Default for ThumbnailLoader {
         let (tx, rx) = mpsc::channel();
         Self {
             queue: ThumbnailQueue::default(),
+            fast: fast::FastLane::default(),
             motion: GalleryMotion::default(),
             quick_start: true,
             visible: HashSet::new(),
@@ -357,6 +360,7 @@ impl Default for ThumbnailLoader {
 
 impl Drop for ThumbnailLoader {
     fn drop(&mut self) {
+        self.fast.invalidate(|_| true);
         self.queue.clear();
         self.disk_priority.set_paths(std::iter::empty());
     }
@@ -428,6 +432,7 @@ impl ThumbnailLoader {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.fast.invalidate(|_| true);
         self.queue.clear();
         self.reset_gallery_scroll();
         self.visible.clear();
@@ -439,6 +444,7 @@ impl ThumbnailLoader {
     }
 
     pub(crate) fn refresh_index(&mut self) {
+        self.fast.invalidate(|key| is_video_path(&key.path));
         // Replace, not clear, so an old worker cannot repopulate obsolete manifest lookups.
         self.stills = Arc::default();
         for (key, cancelled) in &self.queue.active {
@@ -467,6 +473,7 @@ impl ThumbnailLoader {
     }
 
     pub(crate) fn invalidate(&mut self, path: &Path) {
+        self.fast.invalidate(|key| key.path == path);
         self.queue.active.retain(|key, cancelled| {
             if key.path == path {
                 cancelled.store(true, Ordering::Relaxed);
@@ -490,11 +497,13 @@ impl ThumbnailLoader {
         self.queue.image_jobs
             + self.queue.video_jobs
             + self.queue.indexed_video_jobs
+            + self.fast.in_flight()
     }
 
     pub(crate) fn begin_frame(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         self.visible.clear();
+        self.accept_cached(ctx);
         while let Ok(ThumbnailResult { job, image }) = self.rx.try_recv() {
             if !self.queue.finish(&job) {
                 continue;
@@ -576,6 +585,7 @@ impl ThumbnailLoader {
             .requests
             .iter()
             .any(|r| self.visible.contains(&r.key));
+        self.dispatch_cached(ctx);
         self.disk_priority.set_paths(
             self.queue
                 .requests

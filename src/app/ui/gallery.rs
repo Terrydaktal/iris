@@ -32,7 +32,7 @@ fn show_gallery_rows(
     scroll_source: egui::scroll_area::ScrollSource,
     scroll_to_top: bool,
     mut show_tile: impl FnMut(&mut egui::Ui, usize, usize, egui::Rect),
-) -> egui::scroll_area::ScrollAreaOutput<()> {
+) -> egui::scroll_area::ScrollAreaOutput<(std::ops::Range<usize>, usize, egui::Vec2)> {
     let scroll = ui.spacing().scroll;
     let scrollbar_width = scroll
         .allocated_width()
@@ -60,7 +60,7 @@ fn show_gallery_rows(
         .scroll_source(scroll_source)
         .wheel_scroll_multiplier(egui::vec2(1.0, scroll_speed_multiplier))
         .show_rows(ui, row_height, num_rows, |ui, row_range| {
-            for row_idx in row_range {
+            for row_idx in row_range.clone() {
                 let start_idx = row_idx * cols;
                 let end_idx = (start_idx + cols).min(num_items);
                 let row_width = cols as f32 * tile_width + cols.saturating_sub(1) as f32 * 12.0;
@@ -74,6 +74,7 @@ fn show_gallery_rows(
                     show_tile(ui, row_idx, item_idx, rect);
                 }
             }
+            (row_range, cols, egui::vec2(tile_width, tile_height))
         })
 }
 
@@ -670,6 +671,27 @@ impl ImageViewer {
                         scroll.inner_rect.height(),
                         ui.input(|input| input.time),
                     );
+                    let (rows, cols, points) = scroll.inner;
+                    let up = self.thumbnail_loader.moving_up();
+                    for offset in 0..3 {
+                        let row = if up {
+                            let Some(row) = rows.start.checked_sub(offset + 1) else { break };
+                            row
+                        } else {
+                            rows.end + offset
+                        };
+                        for idx in row * cols..((row + 1) * cols).min(num_items) {
+                            if is_active_semantic_search {
+                                let result = &self.semantic_results[semantic_gallery_indices.at(idx)];
+                                if let Some(path) = &result.media_path {
+                                    self.thumbnail_loader.prefetch(path, result.timestamp_sec, points, ctx);
+                                }
+                            } else {
+                                let path = &self.recursive_images[filtered_images.at(idx)];
+                                self.thumbnail_loader.prefetch(path, 0.0, points, ctx);
+                            }
+                        }
+                    }
 
                     let navigation_indices = if is_active_semantic_search {
                         semantic_gallery_indices.clone()
