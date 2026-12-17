@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -292,6 +292,44 @@ class RelocateCollectionTests(unittest.TestCase):
             for row in output_db.open_table("collection_roots").to_arrow().to_pylist()
         }
         self.assertEqual(roots["telegram_backup"], str(self.destination_root))
+
+    def test_relocation_preserves_resume_journal_and_fanout(self):
+        import index_journal
+        import main as indexer
+
+        with patch.object(sys, "argv", [
+            "embedimages", str(self.source_root), "--db-dir", str(self.db_dir),
+            "--collection-id", "telegram_backup",
+        ]):
+            cfg = indexer.parse_args()
+        journal = index_journal.Journal(cfg)
+        key = indexer.scoped_file_name(cfg, self.old_a)
+        with closing(journal.db):
+            journal.register(indexer, cfg, {self.old_a: self.old_a.stat()}, {})
+            journal.prepare(indexer, cfg, {}, None)
+            journal.mark(key, ["ocr"])
+            journal.save_times(key, "profile", [0.5, 1.5])
+            journal.save("face", {journal.frame_key(key, True, 1.5): []})
+        plan = load_relocation_plan(self.manifest, cfg.collection_id)
+        inventory = inspect_database(self.db_dir, cfg.table_name, plan)
+        output = self.root / "relocated"
+        apply_relocation(self.db_dir, output, cfg.table_name, plan, inventory, drop_unmapped=False)
+        cfg.db_dir = output
+        cfg.input_dir = self.destination_root
+        journal = index_journal.Journal(cfg)
+        with closing(journal.db), patch.object(index_journal, "digest_file", side_effect=AssertionError):
+            paths = [self.new_a_one, self.new_a_two]
+            journal.register(indexer, cfg, {p: p.stat() for p in paths}, {})
+            names = {indexer.scoped_file_name(cfg, p) for p in paths}
+            self.assertEqual(journal.proven, names)
+            self.assertEqual(journal.pending("ocr"), names)
+            for name in names:
+                self.assertEqual(journal.scene_times(name, "profile"), [0.5, 1.5])
+                self.assertEqual(journal.saved(journal.frame_key(name, True, 1.5)), {"face": []})
+        cfg.db_dir = self.db_dir
+        original = index_journal.Journal(cfg)
+        with closing(original.db):
+            self.assertEqual(original.pending("ocr"), {key})
 
     def test_published_report_retains_original_captured_source_versions(self) -> None:
         source_db = lancedb.connect(str(self.db_dir))

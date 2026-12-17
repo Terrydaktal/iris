@@ -412,6 +412,13 @@ diagnosis, while the source database remains usable. Derived scene-still and
 cross-media work caches are deliberately invalidated because their directory
 keys encode the old layout; the SIFT BoVW codebook is copied.
 
+The relocation tool snapshots the selected collection's SQLite work journal
+when present. It remaps indexed identities and pending ANN work to each verified
+destination, including fan-out. It keeps source-digest-keyed scene plans,
+perceptual hashes and partial model results. A changed digest or conflicting
+profile does not authorize reuse. Stop the indexer before relocating. The source
+database and its journal are not rewritten.
+
 ## Progress Status
 
 Each run publishes one atomic status file per collection and run under the

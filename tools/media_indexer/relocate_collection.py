@@ -23,6 +23,7 @@ import time
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from itertools import groupby
 from pathlib import Path, PurePosixPath
@@ -1747,6 +1748,71 @@ def _validate_output(
             raise RelocationError("canonical source/coalescing conservation mismatch")
 
 
+def _relocate_progress(source, output, table_name, plan):
+    """Snapshot content-keyed work; translate only verified path bindings."""
+    from index_journal import scope_key
+
+    scope = scope_key(table_name, plan.collection_id)
+    folder = source / "embedimages-status"
+    filename = f"work-{scope}.sqlite3"
+    old = folder / filename
+    if not old.is_file():
+        return []
+    if old.is_symlink() or folder.is_symlink():
+        raise RelocationError("Refusing a symlinked progress journal")
+    target = output / "embedimages-status"
+    target.mkdir(mode=0o700, exist_ok=True)
+    new = target / filename
+    with closing(sqlite3.connect(old.as_uri() + "?mode=ro", uri=True)) as src, closing(
+        sqlite3.connect(new)
+    ) as dst:
+        new.chmod(0o600)
+        src.backup(dst)
+        dst.execute("PRAGMA trusted_schema=OFF")
+        # Only the private output snapshot is rewritten. Keep partial, scenes
+        # and hashes unchanged: their keys contain no filesystem paths.
+        dst.execute("CREATE TEMP TABLE previous AS SELECT name,digest,profile FROM identity")
+        dst.execute("CREATE UNIQUE INDEX previous_name ON previous(name)")
+        pending = {}
+        for key, kind in dst.execute("SELECT name,kind FROM pending"):
+            pending.setdefault(key, set()).add(kind)
+        for kind in ("clip", "face", "ocr"):
+            path = folder / f"pending-{kind}-{scope}.json"
+            if path.is_file() and not path.is_symlink():
+                for key in _read_json_object(path)[0]["files"]:
+                    pending.setdefault(key, set()).add(kind)
+        dst.execute("DELETE FROM identity")
+        dst.execute("DELETE FROM verified_hash")
+        dst.execute("DELETE FROM pending")
+        for key, destinations in plan.mapping.items():
+            original = dst.execute(
+                "SELECT digest,profile FROM previous WHERE name=?", (key,)
+            ).fetchone()
+            for dest in destinations:
+                if dest.missing or not dest.verified_signature:
+                    continue
+                dev, ino, size, mtime, ctime = dest.verified_signature
+                stamp = json.dumps([size, mtime, ctime, dev, ino])
+                name = dest.file_name
+                dst.execute("INSERT OR IGNORE INTO verified_hash VALUES(?,?,?)",
+                            (name, stamp, dest.sha256))
+                if original:
+                    # A mismatched digest/profile must invalidate old inference
+                    # on the next scan, even though the new SHA itself is known.
+                    digest, profile = original
+                    dst.execute("""
+                        INSERT INTO identity VALUES(?,?,?,?)
+                        ON CONFLICT(name) DO UPDATE SET stamp='',profile=''
+                        WHERE digest!=excluded.digest OR profile!=excluded.profile
+                    """, (name, stamp if digest == dest.sha256 else "", digest, profile))
+                dst.executemany("INSERT OR IGNORE INTO pending VALUES(?,?)",
+                                ((name, k) for k in pending.get(key, ())))
+        dst.commit()
+        if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise RelocationError("Output progress journal failed integrity check")
+    return [f"embedimages-status/{filename}"]
+
+
 def apply_relocation(
     source_db_dir: Path,
     output_db_dir: Path,
@@ -1858,6 +1924,7 @@ def apply_relocation(
             destination_db, plan, max(1, int(batch_size))
         )
         report.copied_assets = _copy_sift_assets(source_db_dir, partial, table_name)
+        report.copied_assets.extend(_relocate_progress(source_db_dir, partial, table_name, plan))
 
         for name, specs in index_specs.items():
             if not specs:
