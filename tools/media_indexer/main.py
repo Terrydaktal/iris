@@ -274,6 +274,7 @@ class AppConfig:
     migration_ledger: Path | None = None
     hash_order: str = "auto"
     verify_content: bool = False
+    skip_similar: bool = True
     region_ocr: bool = False
     inference_profile: str = "interactive"
     prefetch: int = 4
@@ -814,9 +815,11 @@ def parse_args() -> AppConfig:
         "--hash-order", choices=("auto", "physical", "scan"), default="auto",
         help="Order fresh SHA-256 reads by first extent on Linux HDDs (auto), try on all devices (physical), or keep discovery order (scan).",
     )
+    parser.add_argument("--region-ocr",action="store_true",help="Experimental Paddle regions for EasyOCR; use matching side limits")
     parser.add_argument("--inference-profile",choices=["interactive","bulk"],default="interactive")
     parser.add_argument("--vision-profile", dest="inference_profile", choices=["interactive","bulk"],
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--prefetch",type=int,choices=range(1,17),default=4)
     parser.add_argument("--model-revision",default="v1",help="Change this identifier after replacing local model weights")
     parser.add_argument("--backend", choices=("aimgr", "local", "coherence"), default="aimgr",
                         help="Use aimgr via the shared tunnel (default) or explicitly select local models.")
@@ -1185,6 +1188,8 @@ def parse_args() -> AppConfig:
     args = parser.parse_args()
     if args.clip_batch_size < 1:
         parser.error("--clip-batch-size must be positive")
+    if args.region_ocr and (args.backend!="aimgr" or args.easyocr_max_side!=args.paddle_ocr_max_side):
+        parser.error("--region-ocr requires aimgr and equal Paddle and EasyOCR maximum sides")
     if args.backend == "local" and (args.host is not None or args.coherence_port is not None):
         parser.error("--host and --aimgr-port require --backend aimgr")
     host = args.host if args.host is not None else "localhost"
@@ -1208,6 +1213,8 @@ def parse_args() -> AppConfig:
     paddle_python = Path(args.paddle_python).expanduser()
     if not paddle_python.is_absolute():
         paddle_python = Path.cwd() / paddle_python
+    if args.local_paddle and args.region_ocr:
+        parser.error("--local-paddle does not return regions for --region-ocr")
     if (args.local_paddle or args.backend == "local") and args.paddle_device == "gpu:0" and str(paddle_python) == sys.executable:
         isolated = Path(__file__).parent / "paddle_cuda/.venv/bin/python"
         if isolated.is_file():
@@ -1218,8 +1225,8 @@ def parse_args() -> AppConfig:
         local_paddle=args.local_paddle,
         media_manifest=tuple(args.media_manifest), migration_ledger=args.migration_ledger, verify_content=args.verify_content,
         hash_order=args.hash_order,
-        inference_profile=args.inference_profile,
-        model_revision=args.model_revision,
+        region_ocr=args.region_ocr,inference_profile=args.inference_profile,
+        prefetch=args.prefetch, model_revision=args.model_revision,
         backend=args.backend,
         host=host,
         coherence_port=port,
@@ -6066,6 +6073,7 @@ def main() -> None:
 
 def run_index(cfg,journal):
     import index_journal
+    import managed_pipeline
     api=sys.modules[__name__]
     if cfg.backend in ("aimgr", "coherence"):
         print_info(f"Inference: aimgr via {cfg.host}:{cfg.coherence_port} (device managed by gateway)")
@@ -6140,6 +6148,9 @@ def run_index(cfg,journal):
 
     cfg.source_digests=journal.keys
     cfg.journal = journal
+    if cfg.backend=="aimgr" and journal.changed:
+        # Check connectivity before invalidating previously usable results.
+        managed_pipeline.capabilities(cfg)
     journal.prepare(api,cfg,records,table)
     changed_file_names = run_video_hash_gate_stage(cfg, table, records, video_paths)
     _, video_frame_map = extract_video_stills(cfg, video_paths, records)
@@ -6227,7 +6238,16 @@ def run_index(cfg,journal):
         repair_changed, cleared_processing = repair_image_masters(cfg, table, records, media_items)
         changed_file_names |= repair_changed
         delete_ann_rows_for_files_from_all_ann(cfg, cleared_processing)
-    clip_changed = run_clip_stage(cfg, table, records, media_items)
+    managed,errors=False,set()
+    if (cfg.backend=="aimgr" and not cfg.rerun_stages and not cfg.rerun_paddle_ocr
+            and not cfg.rerun_face_failures and not cfg.rerun_zero_face_detections
+            and not cfg.skip_paddle_ocr and not cfg.wipe_paddle_failures_before_run
+            and any(managed_pipeline.needs(api,cfg,records.get(it.file_name),it) for it in media_items)):
+        caps=managed_pipeline.capabilities(cfg)
+        if caps:
+            managed=True
+            _,errors=managed_pipeline.run(api,cfg,table,records,media_items,journal,caps)
+    clip_changed = set() if managed else run_clip_stage(cfg, table, records, media_items)
     changed_file_names |= clip_changed
     db = lancedb.connect(str(cfg.db_dir))
     clip_table_name = ann_table_name(cfg.table_name, "clip")
@@ -6244,7 +6264,7 @@ def run_index(cfg,journal):
         report_stage_complete("Stage 4b/8 CLIP ANN row build/delete", 0, "files")
         report_stage_complete("Stage 4c/8 CLIP ANN index build/finalize", 0, "files")
     changed_file_names |= run_sift_master_match_stage(cfg, table, records, media_items)
-    face_changed = run_face_stage(cfg, table, records, media_items)
+    face_changed = set() if managed else run_face_stage(cfg, table, records, media_items)
     changed_file_names |= face_changed
     face_table_name = ann_table_name(cfg.table_name, "face")
     face_sync_files = (
@@ -6264,12 +6284,14 @@ def run_index(cfg,journal):
         if reset_count > 0:
             print(f"[paddle] cleared {reset_count} previously failed paddle_ocr rows for this run")
     paddle_changed: set[str] = set()
-    if not cfg.skip_paddle_ocr or should_rerun_stage(cfg, "7"):
+    if managed:
+        pass
+    elif not cfg.skip_paddle_ocr or should_rerun_stage(cfg, "7"):
         paddle_changed = run_paddle_detection_stage(cfg, table, records, media_items)
         changed_file_names |= paddle_changed
     else:
         report_stage_skipped("Stage 7/8 PaddleOCR", "--skip-paddle-ocr was requested")
-    easyocr_changed = run_easyocr_stage(cfg, table, records, media_items)
+    easyocr_changed = set() if managed else run_easyocr_stage(cfg, table, records, media_items)
     changed_file_names |= easyocr_changed
     ocr_table_name = ann_table_name(cfg.table_name, "ocr")
     ocr_sync_files = set() if cfg.skip_ocr_ann else (
@@ -6291,7 +6313,17 @@ def run_index(cfg,journal):
     else:
         report_stage_complete("Stage 8b/8 OCR ANN row build/delete", 0, "files")
         report_stage_complete("Stage 8c/8 OCR ANN index build/finalize", 0, "files")
+    if not managed and journal.db.execute("SELECT 1 FROM partial LIMIT 1").fetchone():
+        journal.discard(
+            journal.task(item, frame)
+            for item in media_items
+            if (row := records.get(item.file_name)) and not row.get("processing_error")
+            and not skip_processing_applies(row) and not managed_pipeline.needs(api, cfg, row, item)
+            for frame in item.frame_refs
+        )
     print_summary(records, media_items)
+    if errors:
+        raise RuntimeError("Incomplete frames; retry the same command to resume")
 
 
 if __name__ == "__main__":

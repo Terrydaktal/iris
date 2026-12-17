@@ -60,6 +60,52 @@ Completed media rows are reused; pending search-index updates are tracked in
 `embedimages-status/`. Keep this directory private. A forced rerun repeats
 the requested stages. Don't run multiple writers against the same database.
 
+## Incremental and bulk indexing
+
+Run from this directory, preserving the existing collection ID, root and database:
+
+```sh
+uv run embedimages /archive/media --db-dir /indexes/iris --collection-id photos --inference-profile bulk
+uv run embedimages /archive/media --db-dir /indexes/iris --collection-id photos --media-manifest /private/deltas/run.jsonl
+uv run python benchmark_workers.py --workers clip --precision fp32 fp16 bf16
+```
+
+Use the default interactive profile for smaller jobs. Bulk requests yield to interactive
+requests and can keep automatic workers warm for four minutes. Bulk SigLIP uses
+FP16 on supported GPUs and FP32 on CPU. No mode unloads a chat model.
+The benchmark sends generated frames to the shared gateway, not collection files.
+
+The bulk profile applies to every stage, including MiniLM and serial reruns.
+For requests still waiting after 10 seconds, Iris checks aimgr telemetry and
+reports progress every 30 seconds. It reports CPU/GPU placement changes and
+reduced batch limits after GPU memory pressure. MiniLM and single-image calls
+can omit the device; Iris samples worker placement at most once per minute
+per client in that case. Inference continues if telemetry is unavailable.
+
+Bulk mode retries queue saturation (429) and aimgr queue timeouts (503) with
+backoff and a 30-minute retry budget per request. Other transport failures
+keep the three-attempt limit. If an uploaded frame lease expires, Iris renews
+it up to three times per packet and retries only the affected stage. If the
+run stops, rerun the same command to resume from saved checkpoints.
+
+On capable gateways, `managed_pipeline.py` overlaps decode, one upload ahead,
+Paddle detection and inference. It uploads each packet to `/v1/images/upload`.
+The CLIP, face and two OCR stages share that packet through the batch routes
+under `/v1/images/`. Iris releases it at `/v1/images/release` and sends OCR
+text to `/v1/text/embed` for text embeddings.
+`--clip-batch-size` bounds each packet (default 8; interactive cap 4, bulk cap 32);
+`--prefetch` bounds parallel preparation. The worker may use smaller GPU batches.
+Bulk mode can reuse Paddle's text boxes on the same frame when the worker
+reports high detection scores, simple geometry and no unexplained edges.
+Iris rescales those boxes to EasyOCR's input size. Missing or ambiguous boxes,
+low recognition confidence or missing lines trigger full EasyOCR detection.
+The inference checkpoint counts frames offered and successfully reused in
+`regions_offered` and `regions_reused`. This is a heuristic, not a guarantee
+of identical text. The default interactive profile keeps independent detection.
+Experimental `--region-ocr` bypasses the detection-quality gate and requires
+equal Paddle and EasyOCR max sides.
+Forced stage reruns and older gateways use the serial path.
+
 `index_journal.py` keeps private SQLite checkpoints in `embedimages-status/`.
 The first full scan reads file contents for SHA-256 unless you supply
 `--migration-ledger /path/to/audit.sqlite3` from a trusted tgbackman migration.
@@ -85,8 +131,6 @@ results across exact matches with matching media type and frame timestamps,
 even if the completed copy sorts last. Full scans can reuse MiniLM vectors
 for identical OCR text in the same collection.
 
-## Incremental indexing
-
 Repeat `--media-manifest` for multiple tgbackman deltas in chronological order.
 Only list files within the original root. The indexer checks hashes before
 processing. Deltas don't remove rows, migrate legacy keys or refresh global
@@ -94,6 +138,9 @@ cross-media links. Run an occasional full scan for those links. Missing search
 tables may require reading all database rows even for a delta.
 
 ## Stage Implementation Reference
+
+The table below describes the original local stages. Managed inference groups
+the image stages together; the backend controls device selection.
 
 | Stage | Purpose | Model, algorithm, or tool |
 | --- | --- | --- |

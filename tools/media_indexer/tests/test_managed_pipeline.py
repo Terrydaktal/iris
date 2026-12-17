@@ -179,3 +179,126 @@ def test_migration_and_interrupted_hashes(tmp_path, monkeypatch):
     cfg.input_dir = tmp_path
     with pytest.raises(ValueError, match="destination"):
         index_journal.migration_hashes(cfg, scan)
+
+
+def test_invalid_batch_indices(monkeypatch):
+    client = remote.Coherence()
+    monkeypatch.setattr(
+        client, "request", lambda *a, **k: {"items": [{"index": 0}, {"index": 0}]}
+    )
+    with pytest.raises(remote.CoherenceError):
+        client.batch("clip", "lease", [0, 1])
+
+
+@pytest.mark.parametrize("expiry", ["ocr", "race", "repeated"])
+def test_lease_renewal(monkeypatch, expiry):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    import managed_pipeline as pipeline
+
+    calls = []
+    barrier = Barrier(2, timeout=3)
+    saved = {}
+    stats = Counter()
+    released = []
+    cfg = SimpleNamespace(
+        inference_profile="bulk",
+        region_ocr=True,
+        paddle_ocr_max_side=640,
+        easyocr_max_side=640,
+        face_det_threshold=0.5,
+    )
+    packet = [("key", {"clip", "face", "paddle", "ocr"}, False, b"image")]
+
+    def request(self, name, body=None, *args, **kwargs):
+        if name == "release":
+            released.append(kwargs["headers"]["X-Frame-Lease"])
+            return {}
+        if name == "frames":
+            return {
+                "lease": str(stats["packets"] + 1),
+                "sha256": hashlib.sha256(body).hexdigest(),
+            }
+        opts = json.loads(body)
+        stage = name.split("/")[0]
+        calls.append(stage)
+        assert opts["indices"] == [0]
+        if expiry == "race" and opts["lease"] == "old":
+            barrier.wait()
+            raise remote.Expired()
+        if stage == "ocr":
+            assert opts["regions"] == {"0": [[1, 2, 3, 4]]}
+            if expiry == "repeated" or opts["lease"] == "old":
+                raise remote.Expired()
+        fields = {
+            "clip": {
+                "embedding": [1.0] + [0.0] * 1023,
+                "preprocessing": "siglip2-384-squash-v1",
+            },
+            "face": {"faces": []},
+            "paddle": {"text_detected": True, "regions": [[1, 2, 3, 4]]},
+            "ocr": {"lines": [{"text": "ok"}]},
+        }
+        return {"items": [dict(fields[stage], index=0)]}
+
+    monkeypatch.setattr(remote.Coherence, "request", request)
+    clients = remote.Coherence(), remote.Coherence()
+    clients[0].auto = True
+
+    def save(stage, values):
+        assert stage not in saved
+        saved[stage] = values["key"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        args = (main, cfg, packet, clients, pool, stats, save, "old")
+        if expiry == "repeated":
+            with pytest.raises(remote.CoherenceError, match="Repeated"):
+                pipeline.process_packet(*args)
+            assert stats["packets"] == 3
+            assert released == ["3"]
+            assert "ocr" not in saved
+            return
+        pipeline.process_packet(*args)
+    assert saved["ocr"] == "ok"
+    assert stats["packets"] == stats["lease_renewals"] == 1
+    assert released == ["1"]
+    assert Counter(calls) == {
+        "clip": 1 + (expiry == "race"),
+        "paddle": 1 + (expiry == "race"),
+        "face": 1,
+        "ocr": 1 + (expiry == "ocr"),
+    }
+
+
+def test_bulk_region_reuse():
+    from types import SimpleNamespace
+
+    from managed_pipeline import ocr_regions
+
+    cfg = SimpleNamespace(
+        inference_profile="bulk",
+        region_ocr=False,
+        paddle_ocr_max_side=2048,
+        easyocr_max_side=1600,
+    )
+    box = [[128, 64], [512, 64], [512, 128], [128, 128]]
+    row = {"regions": [box], "regions_reliable": True, "region_size": [2048, 1024]}
+    assert ocr_regions(cfg, row) == [[[100, 50], [400, 50], [400, 100], [100, 100]]]
+    for bad in (
+        {"regions_reliable": False},
+        {"region_size": None},
+        {"regions": [box, [[0, 0]]]},
+        {"regions": [box] * 256},
+        {"region_size": [100, 100]},
+        {"regions": [[[1, 1]] * 4]},
+    ):
+        assert ocr_regions(cfg, {**row, **bad}) is None
+    assert ocr_regions(cfg, {"regions": [box]}) is None
+    cfg.inference_profile = "quality"
+    assert ocr_regions(cfg, row) is None
+    cfg.inference_profile = "bulk"
+    cfg.easyocr_max_side = 2560
+    assert ocr_regions(cfg, row) is None
