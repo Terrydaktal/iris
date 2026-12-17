@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,9 @@ import pyarrow as pa
 
 from main import (
     FaceEmbedder,
+    FACE_DET_THRESHOLD_DEFAULT,
+    managed_face_embeddings,
+    remote,
     SCHEMA,
     compact_error_message,
     default_insightface_root,
@@ -25,9 +29,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--table", default="media_index")
     parser.add_argument("--file-name", required=True)
     parser.add_argument("--collection-root", action="append", default=[], metavar="COLLECTION_ID=/ABS/PATH")
-    parser.add_argument("--insightface-root", type=Path, default=default_insightface_root())
-    parser.add_argument("--det-threshold", type=float, default=0.25)
-    return parser.parse_args()
+    parser.add_argument("--backend", choices=("aimgr", "local"), default="aimgr")
+    parser.add_argument("--insightface-root", type=Path)
+    parser.add_argument("--det-threshold", type=float)
+    args = parser.parse_args()
+    if args.det_threshold is None:
+        args.det_threshold = FACE_DET_THRESHOLD_DEFAULT if args.backend == "aimgr" else 0.25
+    if args.backend == "aimgr" and (args.insightface_root or not 0.5 <= args.det_threshold <= 1):
+        parser.error("aimgr accepts thresholds from 0.5 to 1. Use --backend local for custom weights or lower thresholds.")
+    return args
 
 
 def parse_roots(values: list[str]) -> dict[str, Path]:
@@ -87,9 +97,14 @@ def main() -> int:
 
     updated = dict(row)
     try:
-        frame = read_image_bgr(path)
-        embedder = FaceEmbedder(args.insightface_root.expanduser(), det_thresh=args.det_threshold)
-        embeddings = embedder.detect_and_embed_frame(frame)
+        if args.backend == "aimgr":
+            with closing(remote.Coherence()) as client:
+                embeddings = managed_face_embeddings(client, path, args.det_threshold)
+        else:
+            frame = read_image_bgr(path)
+            root = args.insightface_root or default_insightface_root()
+            embedder = FaceEmbedder(root.expanduser(), det_thresh=args.det_threshold)
+            embeddings = embedder.detect_and_embed_frame(frame)
         updated["face_groups"] = [
             {
                 "timestamp_sec": 0.0,
@@ -100,6 +115,9 @@ def main() -> int:
             updated["processing_error_stage"] = None
             updated["processing_error"] = None
     except Exception as exc:
+        if args.backend == "aimgr":
+            # A deferred remote request must never erase the current vectors.
+            raise
         updated["face_groups"] = [
             {
                 "timestamp_sec": 0.0,

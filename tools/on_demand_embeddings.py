@@ -15,6 +15,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Compute CLIP and/or face embeddings for a single image path."
     )
+    parser.add_argument("--backend", choices=("aimgr", "local"), default="aimgr")
     parser.add_argument("--image", type=Path)
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--clip", action="store_true")
@@ -60,7 +61,7 @@ def clear_cuda_cache() -> None:
     gc.collect()
 
 
-def detect_face_details(frame, face_embedder) -> list[dict]:
+def detect_face_details(frame, face_embedder=None, *, managed=None) -> list[dict]:
     import cv2
     import numpy as np
 
@@ -82,21 +83,30 @@ def detect_face_details(frame, face_embedder) -> list[dict]:
             return [width - y2, x1, width - y1, x2]
         return [x1, y1, x2, y2]
 
-    for det_size in (face_embedder.det_size, face_embedder.fallback_det_size):
+    def detections(variant):
+        if managed is not None:
+            yield from managed(variant)
+            return
+        for detected in face_embedder.app.get(variant):
+            vec = getattr(detected, "normed_embedding", None)
+            if vec is None:
+                vec = getattr(detected, "embedding", None)
+            box = getattr(detected, "bbox", None)
+            if vec is not None and box is not None:
+                yield vec, box
+
+    # The managed detector has one fixed input size. Apply the same rotation
+    # transforms to both providers before returning normalised coordinates.
+    sizes = (640,) if managed is not None else (face_embedder.det_size, face_embedder.fallback_det_size)
+    for det_size in sizes:
         if det_size <= 0:
             continue
-        face_embedder._prepare_det_size(det_size)
+        if managed is None:
+            face_embedder._prepare_det_size(det_size)
         for rotation_code, rotation in variants:
             variant = frame if rotation_code is None else cv2.rotate(frame, rotation_code)
             details = []
-            for detected in face_embedder.app.get(variant):
-                vec_raw = getattr(detected, "normed_embedding", None)
-                if vec_raw is None:
-                    vec_raw = getattr(detected, "embedding", None)
-                bbox_raw = getattr(detected, "bbox", None)
-                if vec_raw is None or bbox_raw is None:
-                    continue
-
+            for vec_raw, bbox_raw in detections(variant):
                 vector = np.asarray(vec_raw, dtype=np.float32).flatten()
                 norm = float(np.linalg.norm(vector))
                 if norm <= 0:
@@ -120,11 +130,12 @@ def detect_face_details(frame, face_embedder) -> list[dict]:
 
 
 class EmbeddingModels:
-    def __init__(self):
+    def __init__(self, backend="aimgr"):
         sys.path.insert(0, str(resolve_media_indexer_root()))
         import main as indexer
 
         self.api = indexer
+        self.managed = indexer.remote.Coherence() if backend == "aimgr" else None
         self.clip = None
         self.face = None
 
@@ -135,6 +146,22 @@ class EmbeddingModels:
         want_details = bool(request.get("face_details"))
         want_faces = want_details or bool(request.get("faces"))
         want_clip = bool(request.get("clip")) or not want_faces
+        if self.managed is not None:
+            api = self.api
+            clip = None
+            details = []
+            if want_clip:
+                rgb = api.bgr_to_pil(api.read_image_bgr(path))
+                clip = self.managed.image("clip", api.clamp_pil_max_side(rgb, api.CLIP_PREPROCESS_MAX_SIDE))
+            if want_faces:
+                frame = api.read_image_bgr_resized(path, 2048)
+                details = detect_face_details(
+                    frame, managed=lambda variant: self.managed.image(
+                        "face", api.bgr_to_pil(variant), face_details=True
+                    )
+                )
+            return dict(ok=True, clip_embedding=clip, face_embeddings=[d["embedding"] for d in details],
+                        face_details=details if want_details else [])
         frame = self.api.read_image_bgr(path)
         clip_embedding = None
         face_embeddings = []
@@ -179,7 +206,7 @@ def main() -> int:
         return emit({"ok": False, "error": "--image is required"})
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            models = EmbeddingModels()
+            models = EmbeddingModels(args.backend)
     except Exception as exc:
         return emit({"ok": False, "error": f"failed to import media_indexer main.py: {exc}"})
 

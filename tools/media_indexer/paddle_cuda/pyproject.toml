@@ -1,0 +1,17 @@
+[project]
+name = "paddle-cuda"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "opencv-python-headless>=4.12",
+    "paddleocr>=3.4,<4",
+    "paddlepaddle-gpu==3.3.0",
+]
+
+[tool.uv.sources]
+paddlepaddle-gpu = { index = "paddle" }
+
+[[tool.uv.index]]
+name = "paddle"
+explicit = true
+url = "https://www.paddlepaddle.org.cn/packages/stable/cu130/"

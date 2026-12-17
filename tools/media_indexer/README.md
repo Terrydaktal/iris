@@ -1,8 +1,48 @@
 # Media Indexer
 
-Incremental media indexing pipeline. CPU stages scan files, calculate hashes, and verify
-SIFT matches. GPU stages create CLIP/SigLIP2, face, and OCR embeddings when their
-configured runtimes support CUDA.
+Incremental media indexing pipeline. Local GPU preprocessing and inference placement
+are independent. The indexer delegates CLIP/SigLIP2, face and OCR inference to aimgr by default.
+
+## Select the inference backend
+
+Run from this directory. Keep the same input directory, collection ID and
+LanceDB directory when changing machines. The default is `--backend aimgr`. Both the indexer and
+`../on_demand_embeddings.py` reuse the shared SSH tunnel to the AI host.
+An unavailable manager leaves the failed item available for retry.
+The indexer still accepts `--backend coherence` for the legacy single-image transport.
+
+```sh
+uv run python main.py /path/to/photos --db-dir /path/to/lancedb --collection-id photos
+uv run python main.py /path/to/photos --db-dir /path/to/lancedb --collection-id photos --backend aimgr --host ai
+uv run python main.py /path/to/photos --db-dir /path/to/lancedb --collection-id photos --backend local
+```
+
+The same flags work with `embedimages`. aimgr defaults to localhost,
+port 18000 (override with `--aimgr-port`). Localhost uses whatever is
+listening on the loopback port, **including any existing SSH tunnel**. Choose
+`--backend local` for on-machine models without aimgr. Other host names
+are trusted OpenSSH destinations, not HTTP URLs. Set up the host key and
+noninteractive SSH authentication before using them.
+
+Scanning, deduplication, video still extraction, SIFT, LanceDB and index
+writes stay on this computer. Only re-encoded image pixels and OCR text go to
+the selected gateway. It must provide SigLIP2,
+Buffalo L, PP-OCRv5 mobile detection, English EasyOCR and MiniLM-L6-v2.
+aimgr chooses device placement, model weights and worker batch settings;
+local CUDA and worker options do not control its devices. The remote face
+detector uses 640px detection with rotation retries, without the local larger
+detector fallback. Results can differ between runtimes.
+
+The single-file face rerun tool also defaults to aimgr. Its managed detector
+uses a minimum confidence of 0.5. Choose `--backend local` for the previous
+0.25 threshold or custom InsightFace weights. A failed remote request leaves
+the existing database row untouched.
+
+On a connection or model error, restore the gateway and repeat the command.
+Completed media rows are reused; pending search-index updates are tracked in
+`embedimages-status/`. Keep this directory private. A forced rerun repeats
+the requested stages. Don't run multiple writers against the same database.
+
 
 ## Stage Implementation Reference
 

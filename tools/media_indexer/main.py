@@ -18,7 +18,7 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TypeVar
@@ -73,6 +73,7 @@ import pyarrow as pa
 import torch
 from PIL import Image
 from tqdm import tqdm
+import coherence_client as remote
 
 if hasattr(cv2, "setLogLevel"):
     cv2.setLogLevel(0)
@@ -287,6 +288,13 @@ class AppConfig:
     repair_image_masters: bool
     repair_only: bool
     rerun_stages: set[str]
+    backend: str = "aimgr"
+    host: str = "localhost"
+    coherence_port: int = 18000
+    region_ocr: bool = False
+    inference_profile: str = "interactive"
+    prefetch: int = 4
+    local_paddle: bool = False
 
 
 @dataclass(frozen=True)
@@ -486,6 +494,7 @@ def status_path(cfg: AppConfig) -> Path:
 def status_configuration(cfg: AppConfig) -> dict[str, Any]:
     """Return bounded, non-path configuration provenance for live diagnosis."""
     return {
+        "backend": cfg.backend,
         "clip_model": cfg.clip_model,
         "clip_batch_size": cfg.clip_batch_size,
         "easyocr_languages": list(cfg.easyocr_langs),
@@ -500,6 +509,7 @@ def status_configuration(cfg: AppConfig) -> dict[str, Any]:
         "paddle_ocr_max_side": cfg.paddle_ocr_max_side,
         "skip_paddle_ocr": cfg.skip_paddle_ocr,
         "hash_workers": cfg.hash_workers,
+        "local_paddle": cfg.local_paddle,
         "face_timeout_seconds": cfg.face_timeout_seconds,
         "face_det_size": cfg.face_det_size,
         "face_fallback_det_size": cfg.face_fallback_det_size,
@@ -808,6 +818,15 @@ def parse_args() -> AppConfig:
         )
     )
     parser.add_argument("input_dir", type=Path, help="Directory to scan for media.")
+    parser.add_argument("--local-paddle", action="store_true",
+                        help="Use the local Paddle worker alongside aimgr (defaults to the isolated CUDA environment).")
+    parser.add_argument("--inference-profile",choices=["interactive","bulk"],default="interactive")
+    parser.add_argument("--vision-profile", dest="inference_profile", choices=["interactive","bulk"],
+                        default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--backend", choices=("aimgr", "local", "coherence"), default="aimgr",
+                        help="Use aimgr via the shared tunnel (default) or explicitly select local models.")
+    parser.add_argument("--host", help="aimgr only: localhost (default) or a trusted SSH host such as ai.")
+    parser.add_argument("--aimgr-port", "--coherence-port", dest="coherence_port", type=int, help="aimgr loopback port (default: 18000).")
     parser.add_argument(
         "--collection-id",
         default=None,
@@ -1169,11 +1188,43 @@ def parse_args() -> AppConfig:
     parser.add_argument('--clip-batch-files', action='store_true', help='Combine single-frame photos in a CLIP batch (uses more GPU memory).')
     parser.add_argument('--skip-ocr-ann', action='store_true', help='Skip OCR vector updates; Iris searches the extracted text directly.')
     args = parser.parse_args()
+    if args.clip_batch_size < 1:
+        parser.error("--clip-batch-size must be positive")
+    if args.backend == "local" and (args.host is not None or args.coherence_port is not None):
+        parser.error("--host and --aimgr-port require --backend aimgr")
+    host = args.host if args.host is not None else "localhost"
+    port = args.coherence_port if args.coherence_port is not None else 18000
+    if args.backend in ("aimgr", "coherence"):
+        try:
+            remote.validate_target(host, port)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if normalize_clip_model_name(args.clip_model) != DEFAULT_CLIP_MODEL:
+            parser.error("aimgr requires the default SigLIP2 model")
+        if args.ocr_text_model != remote.MINILM and not args.skip_ocr_ann:
+            parser.error("aimgr requires all-MiniLM-L6-v2 for OCR embeddings")
+        if args.paddle_det_model != remote.PADDLE or args.easyocr_langs.strip() != "en":
+            parser.error("aimgr supports PP-OCRv5_mobile_det and English EasyOCR")
+        if args.face_det_size != 640 or not 0.5 <= args.face_det_threshold <= 1:
+            parser.error("aimgr uses a 640px face detector with a minimum threshold of 0.5")
+        if min(args.clip_batch_size, args.ann_text_batch_size, args.max_face_embeddings_per_file) < 1:
+            parser.error("Batch and embedding limits must be positive")
     input_dir = args.input_dir.resolve()
     paddle_python = Path(args.paddle_python).expanduser()
     if not paddle_python.is_absolute():
         paddle_python = Path.cwd() / paddle_python
+    if (args.local_paddle or args.backend == "local") and args.paddle_device == "gpu:0" and str(paddle_python) == sys.executable:
+        isolated = Path(__file__).parent / "paddle_cuda/.venv/bin/python"
+        if isolated.is_file():
+            paddle_python = isolated
+        elif args.local_paddle:
+            parser.error("Run uv sync --project paddle_cuda or supply --paddle-python for --local-paddle")
     return AppConfig(
+        local_paddle=args.local_paddle,
+        inference_profile=args.inference_profile,
+        backend=args.backend,
+        host=host,
+        coherence_port=port,
         input_dir=input_dir,
         collection_id=(
             args.collection_id.strip()
@@ -2581,8 +2632,9 @@ class FaceEmbedder:
         self.current_det_size = det_size
         self._assert_cuda(self.app)
 
+    @staticmethod
     def _dedupe_embeddings(
-        self, existing: list[list[float]], incoming: list[list[float]], cosine_thresh: float
+        existing: list[list[float]], incoming: list[list[float]], cosine_thresh: float
     ) -> list[list[float]]:
         if not incoming:
             return existing
@@ -2596,7 +2648,8 @@ class FaceEmbedder:
             existing_np.append(vec_np)
         return merged
 
-    def _rotation_variants(self, frame: np.ndarray) -> list[np.ndarray]:
+    @staticmethod
+    def _rotation_variants(frame: np.ndarray) -> list[np.ndarray]:
         return [
             cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE),
             cv2.rotate(frame, cv2.ROTATE_180),
@@ -2852,6 +2905,56 @@ def normalize_clip_model_name(model_name: str) -> str:
     if value.startswith("timm/") or value.startswith("laion/"):
         return f"hf-hub:{value}"
     return value
+
+
+def managed_face_embeddings(client, path, threshold, dedupe_cosine=FACE_DEDUP_COSINE_DEFAULT):
+    frame = read_image_bgr_resized(path, 2048)
+
+    def detect_one(image):
+        return [
+            vector for confidence, vector in client.image("face", bgr_to_pil(image))
+            if confidence >= threshold
+        ]
+
+    embeddings = detect_one(frame)
+    if not embeddings:
+        for rotated in FaceEmbedder._rotation_variants(frame):
+            embeddings = FaceEmbedder._dedupe_embeddings(
+                embeddings, detect_one(rotated), dedupe_cosine
+            )
+    return embeddings
+
+
+class CoherenceWorker(remote.Coherence):
+    """Adapt the gateway to the same per-stage interfaces as local workers."""
+
+    def __init__(self, cfg: AppConfig):
+        super().__init__(cfg.host, cfg.coherence_port, profile=cfg.inference_profile)
+        self.cfg = cfg
+
+    def embed_frames(self, frames_bgr):
+        return [
+            self.image("clip", clamp_pil_max_side(bgr_to_pil(frame), CLIP_PREPROCESS_MAX_SIDE))
+            for frame in frames_bgr
+        ]
+
+    def detect(self, path, timeout_seconds):
+        # Allow for the gateway's admission queue before the inference deadline.
+        self.http.timeout = 120 + timeout_seconds
+        return managed_face_embeddings(self, path, self.cfg.face_det_threshold, self.cfg.face_dedupe_cosine)
+
+    def has_text(self, path, max_side):
+        return self.image("paddle", bgr_to_pil(read_image_bgr_resized(path, max_side)))
+
+    def extract_text(self, path, max_side):
+        return self.image("ocr", bgr_to_pil(read_image_bgr_resized(path, max_side)))
+
+    def is_alive(self):
+        # HTTP is lazy and reconnects on demand, unlike local subprocess workers.
+        return True
+
+    def embed(self, texts):
+        return super().embed(texts, self.cfg.ann_text_batch_size)
 
 
 class ClipEmbedder:
@@ -3322,6 +3425,8 @@ def mark_stale_face_status_if_needed(
     status = read_status(cfg)
     if not status:
         return
+    if (status.get("effective_configuration") or {}).get("backend") in ("aimgr", "coherence"):
+        return  # An interrupted network request is not a defective image.
     if status.get("stage") != "faces":
         return
     if status.get("state") not in {"starting_file", "reading_frame", "detecting_faces"}:
@@ -3351,6 +3456,30 @@ def mark_stale_face_status_if_needed(
     print(f"[faces] skipping previously stuck file: {item.file_name}")
 
 
+def ann_pending_path(cfg, kind):
+    key = hashlib.sha256(json.dumps([cfg.table_name, cfg.collection_id]).encode()).hexdigest()
+    return cfg.db_dir / "embedimages-status" / f"pending-{kind}-{key}.json"
+
+
+def pending_ann(cfg, kind):
+    path = ann_pending_path(cfg, kind)
+    return set(json.loads(path.read_text(encoding="utf-8"))["files"]) if path.exists() else set()
+
+
+def note_remote_work(cfg, kind, pending):
+    # A stage may have committed Lance rows when the tunnel fails, before its
+    # search side table was updated. Replay those keys even after switching backends.
+    if cfg.backend in ("aimgr", "coherence") and not (kind == "ocr" and cfg.skip_ocr_ann):
+        files = pending_ann(cfg, kind) | {item.file_name for item in pending}
+        _persist_status(ann_pending_path(cfg, kind), {"files": sorted(files)})
+
+
+def complete_ann(cfg, kind):
+    path = ann_pending_path(cfg, kind)
+    if path.exists():
+        _persist_status(path, {"files": []})
+
+
 def run_face_stage(
     cfg: AppConfig,
     table,
@@ -3375,7 +3504,8 @@ def run_face_stage(
         report_stage_complete("Stage 6a/8 Faces", len(media_items), "files")
         return set()
 
-    worker = FaceWorker(
+    note_remote_work(cfg, "face", pending)
+    worker = CoherenceWorker(cfg) if cfg.backend in ("aimgr", "coherence") else FaceWorker(
         cfg.insightface_root,
         det_thresh=cfg.face_det_threshold,
         det_size=cfg.face_det_size,
@@ -3451,6 +3581,9 @@ def run_face_stage(
                                 }
                             )
                         break
+            except remote.CoherenceError:
+                upsert_records_batch(table, records, upsert_batch)
+                raise
             except TimeoutError as exc:
                 consecutive_face_timeouts += 1
                 if consecutive_face_timeouts >= cfg.max_consecutive_face_timeouts:
@@ -3533,6 +3666,14 @@ def clip_photo_batches(items: list[MediaItem], size: int) -> Iterable[list[Media
 
 
 def embed_pending_clip_items(cfg, pending, embedder):
+    try:
+        yield from _embed_pending_clip_items(cfg, pending, embedder)
+    finally:
+        if isinstance(embedder, CoherenceWorker):
+            embedder.close()
+
+
+def _embed_pending_clip_items(cfg, pending, embedder):
     batch_size = cfg.clip_batch_size if cfg.clip_batch_files else 1
     for batch in clip_photo_batches(pending, batch_size):
         loaded = []
@@ -3551,6 +3692,9 @@ def embed_pending_clip_items(cfg, pending, embedder):
         )
         try:
             vectors = embedder.embed_frames([frame for _, frames in loaded for frame in frames])
+        except remote.CoherenceError as exc:
+            yield loaded[0][0], None, exc
+            return
         except Exception as exc:
             if is_gpu_runtime_error(exc):
                 write_status(cfg, stage="clip", state="fatal_gpu_error", error=compact_error_message(exc),
@@ -3597,17 +3741,22 @@ def run_clip_stage(
         return set()
 
     try:
-        embedder = ClipEmbedder(cfg.clip_model, cfg.clip_batch_size)
+        embedder = (CoherenceWorker(cfg) if cfg.backend in ("aimgr", "coherence")
+                    else ClipEmbedder(cfg.clip_model, cfg.clip_batch_size))
     except Exception as exc:
         raise RuntimeError(
             f"CLIP stage failed to initialize on CUDA/OpenCLIP: {compact_error_message(exc)}"
         ) from exc
     upsert_batch: list[dict[str, Any]] = []
     changed: set[str] = set()
+    note_remote_work(cfg, "clip", pending)
     pbar = progress(embed_pending_clip_items(cfg, pending, embedder),
                     desc="Stage 4a/8 CLIP embeddings", unit="file", total=len(pending))
     for file_index, (item, vectors, error) in enumerate(pbar, start=1):
         pbar.set_postfix_str(shorten_for_status(item.file_name), refresh=False)
+        if isinstance(error, remote.CoherenceError):
+            upsert_records_batch(table, records, upsert_batch)
+            raise error
         if error is not None:
             message = compact_error_message(error)
             write_status(cfg, stage="clip", state="failed_file", file_name=item.file_name, error=message)
@@ -3674,8 +3823,12 @@ def run_paddle_detection_stage(
         report_stage_complete("Stage 7/8 PaddleOCR", len(media_items), "files")
         return set()
 
-    print(f"[paddle] worker interpreter: {cfg.paddle_python}")
-    detector = PaddleTextDetector(cfg.paddle_python, cfg.paddle_det_model, cfg.paddle_device)
+    note_remote_work(cfg, "ocr", pending)
+    if cfg.backend in ("aimgr", "coherence") and not cfg.local_paddle:
+        detector = CoherenceWorker(cfg)
+    else:
+        print(f"[paddle] worker interpreter: {cfg.paddle_python}")
+        detector = PaddleTextDetector(cfg.paddle_python, cfg.paddle_det_model, cfg.paddle_device)
     upsert_batch: list[dict[str, Any]] = []
     changed: set[str] = set()
     try:
@@ -3695,6 +3848,9 @@ def run_paddle_detection_stage(
                             "text": None if has_text else "",
                         }
                     )
+            except remote.CoherenceError:
+                upsert_records_batch(table, records, upsert_batch)
+                raise
             except Exception as exc:
                 message = compact_error_message(exc)
                 print_error(f"[paddle] failed: {item.file_name}: {message}")
@@ -3754,6 +3910,7 @@ def run_easyocr_stage(
         or reduced_canvas_size != cfg.easyocr_canvas_size
         or reduced_max_side != cfg.easyocr_max_side
     )
+    note_remote_work(cfg, "ocr", pending)
     primary_extractor = start_easyocr_worker(cfg, cfg.easyocr_gpu)
     reduced_gpu_extractor: EasyOcrWorker | None = None
     cpu_extractor: EasyOcrWorker | None = None
@@ -3815,6 +3972,8 @@ def run_easyocr_stage(
                             try:
                                 text = worker.extract_text(frame_path, attempt_max_side)
                                 break
+                            except remote.CoherenceError:
+                                raise
                             except Exception as exc:
                                 last_exc = exc
                                 worker_alive = worker.is_alive()
@@ -3853,6 +4012,9 @@ def run_easyocr_stage(
                         group["text"] = text
                     elif group.get("text_detected") is False and group.get("text") is None:
                         group["text"] = ""
+            except remote.CoherenceError:
+                upsert_records_batch(table, records, upsert_batch)
+                raise
             except Exception as exc:
                 print_error(f"[easyocr] failed: {item.file_name}: {exc}")
                 if not primary_extractor.is_alive():
@@ -3881,7 +4043,9 @@ def start_easyocr_worker(
     *,
     batch_size_override: int | None = None,
     canvas_size_override: int | None = None,
-) -> EasyOcrWorker:
+) -> EasyOcrWorker | CoherenceWorker:
+    if cfg.backend in ("aimgr", "coherence"):
+        return CoherenceWorker(cfg)
     try:
         return EasyOcrWorker(
             cfg.easyocr_langs,
@@ -5368,8 +5532,7 @@ def ensure_ann_table(db, table_name: str, schema: pa.Schema):
     table = db.open_table(table_name)
     if schema_equivalent(table.schema, schema):
         return table, False
-    db.drop_table(table_name)
-    return db.create_table(table_name, data=[], schema=schema), True
+    raise RuntimeError(f"Incompatible {table_name} schema; a full index migration is required")
 
 
 def safe_vector(vec: Any, expected_dim: int) -> list[float] | None:
@@ -5497,13 +5660,21 @@ def build_ocr_ann_rows_from_entries(
     entries: list[tuple[str, float, str]],
     embedder: TextEmbedder,
     expected_dim: int | None = None,
+    vector_cache=None,
 ) -> tuple[list[dict[str, Any]], int | None]:
     if not entries:
         return [], expected_dim
 
-    print_info(f"{format_stage_label('Stage 8b/8 OCR ANN row build/delete')}: embedding {len(entries)} OCR text entries")
     texts = [entry[2] for entry in entries]
-    vectors = embedder.embed(texts)
+    unique = list(dict.fromkeys(texts))
+    by_text = vector_cache if vector_cache is not None else {}
+    missing = [text for text in unique if text not in by_text]
+    print_info(f"{format_stage_label('Stage 8b/8 OCR ANN row build/delete')}: embedding {len(missing)} new texts for {len(entries)} entries")
+    encoded = embedder.embed(missing) if missing else []
+    if len(encoded)!=len(missing):
+        raise RuntimeError("Missing OCR embeddings; refusing to publish partial index")
+    by_text.update(zip(missing, encoded))
+    vectors = [by_text[t] for t in texts]
     if not vectors:
         return [], expected_dim
 
@@ -5650,6 +5821,7 @@ def sync_ocr_ann_table(
     base_table_name: str,
     records: dict[str, dict[str, Any]],
     target_file_names: set[str],
+    vector_cache=None,
 ) -> None:
     table_name = ann_table_name(base_table_name, "ocr")
     table = db.open_table(table_name) if table_name in db_table_names(db) else None
@@ -5668,18 +5840,21 @@ def sync_ocr_ann_table(
         ensure_ann_index(table, f"{table_name}_vec_idx", "Stage 8c/8 OCR ANN index build/finalize")
         return
 
-    embedder = TextEmbedder(cfg.ocr_text_model, cfg.ann_text_batch_size, cfg.ocr_text_device)
-    if entries:
-        probe_vec = embedder.embed([entries[0][2]])
-        target_dim = len(probe_vec[0]) if probe_vec else None
+    if cfg.backend in ("aimgr", "coherence"):
+        with contextlib.closing(CoherenceWorker(cfg)) as embedder:
+            rows, inferred_dim = build_ocr_ann_rows_from_entries(entries, embedder, expected_dim=384, vector_cache=vector_cache)
+        target_dim = 384
+        if existing_dim is not None and target_dim != existing_dim:
+            raise remote.CoherenceError("MiniLM dimension differs from existing OCR index")
     else:
-        target_dim = None
+        embedder = TextEmbedder(cfg.ocr_text_model, cfg.ann_text_batch_size, cfg.ocr_text_device)
+        rows, inferred_dim = build_ocr_ann_rows_from_entries(entries, embedder, vector_cache=vector_cache)
+        target_dim = inferred_dim
     if existing_dim is not None and target_dim is not None and target_dim != existing_dim:
         print_info(f"{format_stage_label('Stage 8b/8 OCR ANN row build/delete')}: recreating {table_name}; vector dimension changed {existing_dim} -> {target_dim}")
         db.drop_table(table_name)
         table = None
         existing_dim = None
-    rows, inferred_dim = build_ocr_ann_rows_from_entries(entries, embedder, expected_dim=existing_dim)
     dim = existing_dim if existing_dim is not None else (target_dim if target_dim is not None else inferred_dim)
     if dim is None:
         return
@@ -5721,6 +5896,8 @@ def missing_ann_tables(db, base_table_name: str, records: dict[str, dict[str, An
 
 def main() -> None:
     cfg = parse_args()
+    if cfg.backend in ("aimgr", "coherence"):
+        print_info(f"Inference: aimgr via {cfg.host}:{cfg.coherence_port} (device managed by gateway)")
     if not cfg.input_dir.exists() or not cfg.input_dir.is_dir():
         raise RuntimeError(f"Input directory does not exist or is not a directory: {cfg.input_dir}")
 
@@ -5735,6 +5912,20 @@ def main() -> None:
     print_info(f"{format_stage_label('Stage 0b/8 Startup split media files')}: {len(image_paths)} images, {len(video_paths)} videos")
     table = connect_table(cfg.db_dir, cfg.table_name)
     records = load_records(table)
+    if cfg.backend in ("aimgr", "coherence") and not cfg.repair_only:
+        # Never let the ordinary dimension-change/rebuild path silently replace
+        # a user's existing index when switching between inference providers.
+        db = lancedb.connect(str(cfg.db_dir))
+        dims = {"clip": remote.CLIP_DIM, "face": FACE_VECTOR_DIM}
+        if not cfg.skip_ocr_ann:
+            dims["ocr"] = 384
+        tables = db_table_names(db)
+        for kind, required in dims.items():
+            name = ann_table_name(cfg.table_name, kind)
+            if name in tables and get_fixed_vector_dim(db.open_table(name).schema) != required:
+                raise remote.CoherenceError(f"Existing {kind} index is incompatible with aimgr")
+        if infer_clip_vector_dim(records, set(records)) not in (None, remote.CLIP_DIM):
+            raise remote.CoherenceError("Existing SigLIP vectors are incompatible with aimgr")
     migrate_legacy_records_for_scan(cfg, table, records, media_paths)
 
     if cfg.repair_only:
@@ -5844,10 +6035,11 @@ def main() -> None:
     clip_sync_files = (
         set(records.keys())
         if should_rerun_stage(cfg, "4b") or clip_table_name not in db_table_names(db)
-        else clip_changed
+        else clip_changed | pending_ann(cfg, "clip")
     )
     if clip_sync_files:
         sync_clip_ann_table(db, cfg.table_name, records, clip_sync_files)
+        complete_ann(cfg, "clip")
     else:
         report_stage_complete("Stage 4b/8 CLIP ANN row build/delete", 0, "files")
         report_stage_complete("Stage 4c/8 CLIP ANN index build/finalize", 0, "files")
@@ -5858,10 +6050,11 @@ def main() -> None:
     face_sync_files = (
         set(records.keys())
         if should_rerun_stage(cfg, "6b") or face_table_name not in db_table_names(db)
-        else face_changed
+        else face_changed | pending_ann(cfg, "face")
     )
     if face_sync_files:
         sync_face_ann_table(db, cfg.table_name, records, face_sync_files)
+        complete_ann(cfg, "face")
     else:
         report_stage_complete("Stage 6b/8 Face ANN row build/delete", 0, "files")
         report_stage_complete("Stage 6c/8 Face ANN index build/finalize", 0, "files")
@@ -5881,12 +6074,13 @@ def main() -> None:
     ocr_sync_files = set() if cfg.skip_ocr_ann else (
         set(records.keys())
         if should_rerun_stage(cfg, "8b") or ocr_table_name not in db_table_names(db)
-        else (paddle_changed | easyocr_changed)
+        else (paddle_changed | easyocr_changed | pending_ann(cfg, "ocr"))
     )
     if cfg.skip_ocr_ann:
         report_stage_skipped('Stages 8b/8c OCR ANN', '--skip-ocr-ann was requested')
     elif ocr_sync_files:
         sync_ocr_ann_table(db, cfg, cfg.table_name, records, ocr_sync_files)
+        complete_ann(cfg, "ocr")
     else:
         report_stage_complete("Stage 8b/8 OCR ANN row build/delete", 0, "files")
         report_stage_complete("Stage 8c/8 OCR ANN index build/finalize", 0, "files")
