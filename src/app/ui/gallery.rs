@@ -279,7 +279,7 @@ impl ImageViewer {
                     });
                 } else {
                     let gallery_rect = ui.available_rect_before_wrap();
-            let ctrl_zoom_delta = if ui.rect_contains_pointer(gallery_rect) {
+            let ctrl_zoom_delta = if !self.navigation_buttons.block_scroll && ui.rect_contains_pointer(gallery_rect) {
                 ui.input(|input| {
                     if input.modifiers.ctrl {
                         input.zoom_delta()
@@ -300,11 +300,7 @@ impl ImageViewer {
                     let mut single_clicked_item: Option<(usize, GalleryItem)> = None;
                     let mut clicked_similar: Option<PendingSearchRequest> = None;
                     let mut clicked_person: Option<PendingSearchRequest> = None;
-                    let navigation_button_down = ui.input(|input| {
-                        input.pointer.button_down(egui::PointerButton::Extra1)
-                            || input.pointer.button_down(egui::PointerButton::Extra2)
-                    });
-                    let gallery_scroll_source = if navigation_button_down {
+                    let gallery_scroll_source = if self.navigation_buttons.block_scroll {
                         egui::scroll_area::ScrollSource::NONE
                     } else {
                         egui::scroll_area::ScrollSource::ALL

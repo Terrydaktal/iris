@@ -553,6 +553,7 @@ pub(crate) struct ImageViewer {
     pub(crate) recursive_scan_token: Arc<AtomicU64>,
     pub(crate) recursive_scan_generation: u64,
     pub(crate) back_target_is_gallery: bool,
+    pub(crate) navigation_buttons: super::runtime::NavigationButtons,
     pub(crate) side_panel_mode: SidePanelMode,
     pub(crate) exif_search: String,
     pub(crate) open_target: PathBuf,

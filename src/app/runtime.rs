@@ -1,6 +1,91 @@
 use super::desktop::ViewerDrag;
 use super::*;
 
+#[derive(Default)]
+pub(crate) struct NavigationButtons {
+    held: [bool; 2],
+    pressed: [bool; 2],
+    pub(crate) block_scroll: bool,
+}
+
+impl NavigationButtons {
+    fn filter(&mut self, input: &mut egui::RawInput) {
+        use egui::Event;
+        use egui::PointerButton::{Extra1, Extra2};
+        self.block_scroll = self.held.contains(&true);
+        // Keep browser buttons out of egui's drag and kinetic scrolling logic.
+        input.events.retain(|event| {
+            match *event {
+                Event::PointerButton {
+                    button: button @ (Extra1 | Extra2),
+                    pressed,
+                    ..
+                } => {
+                    let index = usize::from(button == Extra2);
+                    self.pressed[index] |= pressed && !self.held[index];
+                    self.held[index] = pressed;
+                    self.block_scroll = true;
+                    return false;
+                }
+                Event::WindowFocused(false) => self.held = [false; 2],
+                _ => {}
+            }
+            true
+        });
+        // Remove the whole frame's wheel input before egui spreads it over later frames.
+        if self.block_scroll {
+            input
+                .events
+                .retain(|event| !matches!(event, Event::MouseWheel { .. } | Event::Zoom(_)));
+        }
+    }
+}
+
+#[test]
+fn side_buttons_navigate_once_even_when_the_pointer_moves() {
+    use egui::PointerButton::{Extra1, Extra2};
+    for button in [Extra1, Extra2] {
+        let ctx = egui::Context::default();
+        let mut buttons = NavigationButtons::default();
+        let mut frame = |events| {
+            let mut input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            buttons.filter(&mut input);
+            ctx.begin_pass(input);
+            let scrolling = ctx.input(|i| {
+                assert!(!i.pointer.any_down());
+                i.smooth_scroll_delta != egui::Vec2::ZERO
+            });
+            let _ = ctx.end_pass();
+            (std::mem::take(&mut buttons.pressed), scrolling)
+        };
+        let wheel = || egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        let event = |pressed, pos| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(10.0, 10.0);
+        let end = egui::pos2(240.0, 120.0);
+        assert_eq!(
+            frame(vec![wheel(), event(true, start)]),
+            ([button == Extra1, button == Extra2], false)
+        );
+        let idle = ([false; 2], false);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(end), wheel()]), idle);
+        assert_eq!(frame(vec![event(false, end), wheel()]), idle);
+        assert_eq!(frame(vec![]), idle);
+        assert_eq!(frame(vec![wheel()]), ([false; 2], true));
+    }
+}
+
 fn visible_duplicate_row(
     ui: &mut egui::Ui,
     row_id: impl std::hash::Hash,
@@ -232,6 +317,10 @@ impl DuplicatePanel {
 }
 
 impl eframe::App for ImageViewer {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.navigation_buttons.filter(input);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Err(error) = self.desktop.poll() {
             self.semantic_status = error;
@@ -267,7 +356,12 @@ impl eframe::App for ImageViewer {
             self.db_loaded,
             self.grid_loading || self.flat_loading,
         );
-        let frame_scroll_delta = ctx.input(|i| {
+        let frame_scroll_delta = ctx.input_mut(|i| {
+            if self.navigation_buttons.block_scroll {
+                i.raw_scroll_delta = egui::Vec2::ZERO;
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                return 0.0;
+            }
             if i.smooth_scroll_delta.y.abs() > f32::EPSILON {
                 i.smooth_scroll_delta.y
             } else {
@@ -491,23 +585,12 @@ impl eframe::App for ImageViewer {
         if !self.show_home_page && !self.show_grid && !self.open_target_is_dir {
             self.poll_flat_directory_refresh(ctx);
         }
-        // Mouse Back click handling:
-        // allow returning to gallery if explicitly marked, or if a gallery list is available.
+        // Allow returning to the gallery if explicitly marked or a gallery list is available.
         let can_back_to_gallery = self.back_target_is_gallery
             || (!self.show_home_page && !self.recursive_images.is_empty());
-        let back_clicked = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1));
-        let forward_clicked = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra2));
+        let [back_pressed, forward_pressed] = std::mem::take(&mut self.navigation_buttons.pressed);
 
-        // Some window/input configurations report browser-button clicks alongside a
-        // scroll delta. Navigation buttons must never move the active scroll area.
-        if back_clicked || forward_clicked {
-            ctx.input_mut(|i| {
-                i.raw_scroll_delta = egui::Vec2::ZERO;
-                i.smooth_scroll_delta = egui::Vec2::ZERO;
-            });
-        }
-
-        if back_clicked {
+        if back_pressed {
             if !self.show_grid && can_back_to_gallery {
                 self.show_grid = true;
                 self.back_target_is_gallery = true;
@@ -516,7 +599,7 @@ impl eframe::App for ImageViewer {
                 self.restore_previous_search(ctx);
             }
         }
-        if forward_clicked && self.show_grid {
+        if forward_pressed && self.show_grid {
             if self.back_target_is_gallery {
                 self.restore_gallery_image(ctx);
             } else if !self.restore_next_search(ctx) {

@@ -143,6 +143,7 @@ impl ImageViewer {
             recursive_scan_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             recursive_scan_generation: 0,
             back_target_is_gallery: false,
+            navigation_buttons: Default::default(),
             side_panel_mode: SidePanelMode::Layout,
             exif_search: String::new(),
             open_target,
