@@ -153,6 +153,25 @@ results across exact matches with matching media type and frame timestamps,
 even if the completed copy sorts last. Full scans can reuse MiniLM vectors
 for identical OCR text in the same collection.
 
+Full scans group perceptually similar images and videos by default.
+`perceptual.py` checks direct master links against the current collection,
+prefers indexed masters, then prioritises higher-resolution images. A link
+in `dedupe_match_file` avoids new CLIP and face inference for that variant;
+it does not copy the master's results or discard existing embeddings.
+`skip_processing` stays false so each byte-distinct variant can have its own
+searchable text, even at 100% pHash similarity. A pHash match is not proof
+that the files, faces or text are identical. Use `--no-skip-similar` on a
+full indexer scan to compute visual results independently. Manifest-only
+runs do not regroup the collection.
+
+To recover previously cleared associations, pass
+`--restore-masters-from-version N` once to the indexer or remote launcher.
+Use a retained version of the **media_index Lance table** from before the
+links were cleared. This reads historical master names and pHashes only,
+checks current targets and similarity, and writes links to the current
+working version. It never rolls back the index. Future full scans reuse
+the links without the historical version.
+
 Repeat `--media-manifest` for multiple tgbackman deltas in chronological order.
 Only list files within the original root. The indexer checks hashes before
 processing. Deltas don't remove rows, migrate legacy keys or refresh global
@@ -408,7 +427,7 @@ UV_CACHE_DIR="/data/.cache/uv" uv run embedimages "/path/to/screenshots" --db-di
 Notes:
 - If `--collection-id` is omitted, it defaults to `<folder-name>@<path-hash>`.
 - `file_name` is stored as `<collection_id>/<relative/path/to/file>`.
-- Dedupe matching still works across the whole DB, including across collections.
+- Visual master selection is restricted to the current full scan and media type.
 
 Optional pHash skip threshold:
 
@@ -546,8 +565,9 @@ Stage details:
 - Interactive terminal output colors stage numbers yellow, stage names cyan, completed states green, warnings/skips/incomplete states orange, and errors red; colors are disabled when output is redirected or `NO_COLOR` is set
 - Stage 0 is startup: filesystem scan, LanceDB open/schema checks, DB row loading, DB row normalization, and legacy key migration checks
 - Stage 3a caches image dimensions and file sizes in the database, refreshing them only when source size or modification time changes
-- Stages 1a/1b compute and apply VideoHash results, marking near-duplicates as `skip_processing=true`
-- Stage 2 skips duplicate videos and reuses valid still manifests when the source video and scene settings are unchanged
+- Stages 1a/1b reuse saved VideoHashes. Full scans link similar visuals by default;
+  `--no-skip-similar` opts out without recalculating hashes.
+- Stage 2 saves selected timestamps before extraction and records each successfully written JPEG separately.
 - Stage 3b computes missing image pHashes
 - Stage 3c computes missing or changed extracted-video-still pHashes
 - Stage 3d applies image pHash grouping results

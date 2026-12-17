@@ -276,6 +276,7 @@ class AppConfig:
     hash_order: str = "auto"
     verify_content: bool = False
     skip_similar: bool = True
+    restore_masters_from_version: int | None = None
     region_ocr: bool = False
     inference_profile: str = "interactive"
     prefetch: int = 4
@@ -824,6 +825,10 @@ def parse_args() -> AppConfig:
         "--hash-order", choices=("auto", "physical", "scan"), default="auto",
         help="Order fresh SHA-256 reads by first extent on Linux HDDs (auto), try on all devices (physical), or keep discovery order (scan).",
     )
+    parser.add_argument("--skip-similar", action=argparse.BooleanOptionalAction, default=True,
+                        help="Group similar visuals on full scans; always check text independently")
+    parser.add_argument("--restore-masters-from-version", type=int,
+                        help="Prefer validated visual links from this prior Lance table version")
     parser.add_argument("--region-ocr",action="store_true",help="Experimental Paddle regions for EasyOCR; use matching side limits")
     parser.add_argument("--inference-profile",choices=["interactive","bulk"],default="interactive")
     parser.add_argument("--vision-profile", dest="inference_profile", choices=["interactive","bulk"],
@@ -1049,7 +1054,7 @@ def parse_args() -> AppConfig:
         "--phash-skip-similarity-pct",
         type=float,
         default=95.0,
-        help="Skip full processing for images when pHash similarity is >= this percent.",
+        help="Minimum image pHash similarity for visual grouping (OCR stays independent).",
     )
     parser.add_argument(
         "--cross-media-similarity-pct",
@@ -1064,7 +1069,7 @@ def parse_args() -> AppConfig:
         "--video-hash-skip-similarity-pct",
         type=float,
         default=80.0,
-        help="Skip full processing for videos when VideoHash similarity is >= this percent.",
+        help="Minimum VideoHash similarity for visual grouping (OCR stays independent).",
     )
     parser.add_argument(
         "--run-sift-master-match",
@@ -1197,6 +1202,11 @@ def parse_args() -> AppConfig:
     args = parser.parse_args()
     if args.clip_batch_size < 1:
         parser.error("--clip-batch-size must be positive")
+    if args.restore_masters_from_version is not None and (
+        args.restore_masters_from_version < 1 or not args.skip_similar
+        or args.media_manifest or args.repair_only or args.repair_image_masters
+    ):
+        parser.error("Restoring master links requires a positive version and a normal full scan")
     if args.region_ocr and (args.backend!="aimgr" or args.easyocr_max_side!=args.paddle_ocr_max_side):
         parser.error("--region-ocr requires aimgr and equal Paddle and EasyOCR maximum sides")
     if args.backend == "local" and (args.host is not None or args.coherence_port is not None):
@@ -1234,7 +1244,8 @@ def parse_args() -> AppConfig:
         accelerator=args.accelerator, local_paddle=args.local_paddle,
         media_manifest=tuple(args.media_manifest), migration_ledger=args.migration_ledger, verify_content=args.verify_content,
         hash_order=args.hash_order,
-        region_ocr=args.region_ocr,inference_profile=args.inference_profile,
+        skip_similar=args.skip_similar,region_ocr=args.region_ocr,inference_profile=args.inference_profile,
+        restore_masters_from_version=args.restore_masters_from_version,
         prefetch=args.prefetch, model_revision=args.model_revision,
         backend=args.backend,
         host=host,
@@ -2086,12 +2097,6 @@ def hash_gate_record_complete(
     return False
 
 
-def should_add_record_to_hash_tree(record: dict[str, Any]) -> bool:
-    if normalize_phash_hex(record.get("phash_hex")) is None:
-        return False
-    return not (record.get("skip_processing") is True and record.get("dedupe_match_file"))
-
-
 def is_likely_thumbnail(path: Path) -> bool:
     lower_name = path.name.lower()
     if "thumb" in lower_name:
@@ -2227,7 +2232,6 @@ def run_hash_gate_for_items(
     records: dict[str, dict[str, Any]],
     items: list[MediaItem],
     is_video_items: bool,
-    similarity_pct: float,
     stage_label: str,
     hash_func: Any,
     hash_workers: int,
@@ -2244,20 +2248,6 @@ def run_hash_gate_for_items(
         report_stage_complete(apply_stage_label or f"{stage_label} apply", 0, "files")
         return set()
 
-    max_distance = max_hamming_for_similarity(similarity_pct)
-    current_names = {item.file_name for item in items}
-    tree = HammingBkTree()
-    for file_name, rec in records.items():
-        if bool(rec.get("is_video")) != is_video_items:
-            continue
-        if file_name in current_names:
-            continue
-        hex_hash = normalize_phash_hex(rec.get("phash_hex"))
-        if hex_hash is None:
-            continue
-        if not should_add_record_to_hash_tree(rec):
-            continue
-        tree.add(int(hex_hash, 16), file_name)
 
     changed: set[str] = set()
     active_items: list[MediaItem] = []
@@ -2297,8 +2287,6 @@ def run_hash_gate_for_items(
                 and existing_hash is not None
                 and hash_gate_record_complete(base, item, is_video_items)
             ):
-                if should_add_record_to_hash_tree(base):
-                    tree.add(int(existing_hash, 16), item.file_name)
                 continue
             active_items.append(item)
             digest = source_digests.get(item.file_name) if source_digests else None
@@ -2377,15 +2365,6 @@ def run_hash_gate_for_items(
                 flush_hash_upserts(table, records, upsert_batch)
             continue
 
-        existing_hash_int = int(existing_hash, 16)
-        best = tree.find_best(existing_hash_int, max_distance=max_distance)
-        matched_file = best[0] if best is not None else None
-        similarity = float((64 - best[1]) * 100.0 / 64.0) if best is not None else None
-        has_stage_data = any(
-            base.get(key) is not None for key in ("face_groups", "clip_groups", "ocr_groups")
-        )
-        should_skip = matched_file is not None and not has_stage_data
-
         mutated = False
         if base.get("is_video") is not is_video_items:
             base["is_video"] = is_video_items
@@ -2403,57 +2382,18 @@ def run_hash_gate_for_items(
             base["processing_error"] = None
             mutated = True
 
-        if should_skip:
-            if base.get("skip_processing") is not True:
-                base["skip_processing"] = True
-                mutated = True
-            if base.get("dedupe_match_file") != matched_file:
-                base["dedupe_match_file"] = matched_file
-                mutated = True
-            rounded_similarity = round(float(similarity), 3) if similarity is not None else None
-            if base.get("dedupe_similarity_pct") != rounded_similarity:
-                base["dedupe_similarity_pct"] = rounded_similarity
-                mutated = True
-            if base.get("face_groups") is not None:
-                base["face_groups"] = None
-                mutated = True
-            if base.get("clip_groups") is not None:
-                base["clip_groups"] = None
-                mutated = True
-            if base.get("ocr_groups") is not None:
-                base["ocr_groups"] = None
-                mutated = True
-            if base.get("faces") is not None:
-                base["faces"] = None
-                mutated = True
-            if any(
-                base.get(key) is not None
-                for key in (
-                    "sift_match_file",
-                    "sift_match_score",
-                    "sift_match_inliers",
-                    "sift_match_good_matches",
-                    "sift_match_inlier_ratio",
-                )
-            ):
-                clear_sift_match_fields(base)
-                mutated = True
-            if base.get("sift_match_checked") is not None:
-                base["sift_match_checked"] = None
-                mutated = True
-        else:
-            if base.get("skip_processing") is not False:
-                base["skip_processing"] = False
-                mutated = True
-            if base.get("dedupe_match_file") is not None:
-                base["dedupe_match_file"] = None
-                mutated = True
-            if base.get("dedupe_similarity_pct") is not None:
-                base["dedupe_similarity_pct"] = None
-                mutated = True
-            if base.get("sift_match_checked") is not None:
-                base["sift_match_checked"] = None
-                mutated = True
+        if base.get("skip_processing") is not False:
+            base["skip_processing"] = False
+            mutated = True
+        if base.get("dedupe_match_file") is not None:
+            base["dedupe_match_file"] = None
+            mutated = True
+        if base.get("dedupe_similarity_pct") is not None:
+            base["dedupe_similarity_pct"] = None
+            mutated = True
+        if base.get("sift_match_checked") is not None:
+            base["sift_match_checked"] = None
+            mutated = True
 
         if mutated:
             recompute_aggregate_fields(base)
@@ -2461,9 +2401,6 @@ def run_hash_gate_for_items(
             changed.add(item.file_name)
             if len(upsert_batch) >= UPSERT_BATCH_SIZE:
                 flush_hash_upserts(table, records, upsert_batch)
-
-        if not should_skip:
-            tree.add(existing_hash_int, item.file_name)
 
     flush_hash_upserts(table, records, upsert_batch)
     return changed
@@ -2503,7 +2440,6 @@ def run_phash_gate_stage(
         records=records,
         items=image_items,
         is_video_items=False,
-        similarity_pct=cfg.phash_skip_similarity_pct,
         stage_label="Stage 3b/8 pHash images",
         hash_func=lambda item: compute_phash_hex(item.source_path),
         batch_phash=acceleration.enabled(cfg),
@@ -2682,7 +2618,6 @@ def run_video_hash_gate_stage(
         records=records,
         items=video_items,
         is_video_items=True,
-        similarity_pct=cfg.video_hash_skip_similarity_pct,
         stage_label="Stage 1a/8 VideoHash (videos)",
         hash_func=lambda item: compute_video_hash_hex(item.source_path, cfg=cfg),
         journal=getattr(cfg, "journal", None),
@@ -5127,7 +5062,7 @@ def run_cross_media_match_stage(
 
 
 def face_stage_complete(record: dict[str, Any] | None, item: MediaItem) -> bool:
-    if skip_processing_applies(record):
+    if skip_processing_applies(record) or (record and record.get("dedupe_match_file")):
         return True
     if not record:
         return False
@@ -5156,7 +5091,7 @@ def should_rerun_face_row(cfg: AppConfig, record: dict[str, Any] | None, item: M
 
 
 def clip_stage_complete(record: dict[str, Any] | None, item: MediaItem) -> bool:
-    if skip_processing_applies(record):
+    if skip_processing_applies(record) or (record and record.get("dedupe_match_file")):
         return True
     if not record:
         return False
@@ -6354,8 +6289,11 @@ def run_index(cfg,journal):
     if cfg.backend=="aimgr" and journal.changed:
         # Check connectivity before invalidating previously usable results.
         managed_pipeline.capabilities(cfg)
+    import perceptual
+    historical = perceptual.history(api, cfg)
     journal.prepare(api,cfg,records,table)
     changed_file_names = run_video_hash_gate_stage(cfg, table, records, video_paths)
+    perceptual.reconcile(api, cfg, table, records, journal, True, historical)
     _, video_frame_map = extract_video_stills(cfg, video_paths, records, journal)
     media_items = build_media_items(cfg, image_paths, video_paths, video_frame_map)
     if not media_items and not any(journal.pending(k) or pending_ann(cfg, k) for k in ("clip", "face", "ocr")):
@@ -6430,6 +6368,8 @@ def run_index(cfg,journal):
         video_frame_map,
         scan_stats,
     )
+    perceptual.reconcile(api, cfg, table, records, journal, False, historical)
+    del historical
     changed_file_names |= run_cross_media_match_stage(
         cfg,
         table,
