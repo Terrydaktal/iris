@@ -40,6 +40,53 @@ def stamp(info):
     )
 
 
+def inventory(root):
+    def fail(exc):
+        raise exc
+
+    for folder, _, names, fd in os.fwalk(root, onerror=fail, follow_symlinks=False):
+        prefix = Path(folder).relative_to(root)
+        for name in names:
+            if os.path.splitext(name)[1].lower() not in IMAGE_EXTS | VIDEO_EXTS:
+                continue
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                yield str(prefix / name), stamp(info)
+
+
+def stream_file(root, name, expected, output):
+    # Re-open relative to directory descriptors, rejecting symlink substitutions.
+    parts = Path(name).parts
+    if not parts or os.path.isabs(name) or ".." in parts:
+        raise ValueError("Invalid media path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open(root, flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open(
+            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+        )
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as source:
+        remaining = expected.st_size
+        if stamp(os.fstat(file_fd)) != expected:
+            raise RuntimeError("Media changed before read")
+        while remaining:
+            data = source.read(min(remaining, 1024 * 1024))
+            if not data:
+                raise EOFError("Short media read")
+            output.write(data)
+            remaining -= len(data)
+        if stamp(os.fstat(file_fd)) != expected:
+            raise RuntimeError("Media changed during read")
+    output.write(b"OK\n")
+    output.flush()
+
+
 def paired_previews(root, files):
     """Only exclude verified attachments; re-index when either stamp changes."""
     cache = Path(
@@ -97,6 +144,29 @@ def paired_previews(root, files):
         return set()
 
 
+def serve(root, requests, output):
+    if requests.readline(32) != b"SCAN\n":
+        raise RuntimeError("No worker handshake")
+    rows = list(inventory(root))
+    if not rows:
+        raise RuntimeError("No media found; check mount")
+    print(f"Serving {len(rows):,} read-only media entries", flush=True)
+    paired = paired_previews(root, {root / name: info for name, info in rows})
+    for row in rows:
+        if root / row[0] in paired:
+            row = (*row, True)
+        output.write(json.dumps(row).encode() + b"\n")
+    output.write(b"END\n")
+    output.flush()
+    while True:
+        command = requests.readline(32)
+        if command == b"DONE\n":
+            return rows
+        if not command.endswith(b"\n") or not command[:-1].isdigit():
+            raise RuntimeError("Worker disconnected or invalid request")
+        stream_file(root, *rows[int(command)], output)
+
+
 class RemotePath(type(Path())):
     """Keep the archive path and its real identity separate from decoder scratch."""
 
@@ -114,3 +184,80 @@ class RemotePath(type(Path())):
 
 def local_media(path):
     return path.materialize() if isinstance(path, RemotePath) else path
+
+
+class RemoteMedia:
+    def __init__(self, requests, data, scratch):
+        self.requests = requests
+        self.data = data
+        self.scratch = scratch
+        self.cache = threading.local()
+        self.lock = threading.Lock()
+        self.transfers = 0
+        self.failed = False
+        self.previews = set()
+
+    def send(self, value):
+        self.requests.write(str(value).encode() + b"\n")
+        self.requests.flush()
+
+    def scan(self, root):
+        self.send("SCAN")
+        files = {}
+        while (line := self.data.readline()) != b"END\n":
+            name, values, *extra = json.loads(line)
+            path = RemotePath(root, name)
+            if extra == [True]:
+                self.previews.add(path)
+            if ".." in path.parts or not path.is_relative_to(root) or path in files:
+                raise ValueError("Invalid inventory")
+            path.transport = self
+            path.index = len(files)
+            path.info = files[path] = Stamp(*values)
+        if not files:
+            raise RuntimeError("Empty inventory")
+        self.count = len(files)
+        return files
+
+    def fetch(self, path):
+        # One seekable file per decoder thread. Scene detection and extraction
+        # can share it. The next request closes and unlinks the old file.
+        cached = getattr(self.cache, "file", None)
+        if cached is not None:
+            if self.cache.index == path.index:
+                return Path(cached.name)
+            cached.close()
+            self.cache.file = None
+        with self.lock:
+            if self.failed:
+                raise ConnectionError("Media transport failed")
+            self.failed = True
+            # The cache owns this until the next fetch on this thread.
+            target = tempfile.NamedTemporaryFile(dir=self.scratch, suffix=path.suffix)  # noqa: SIM115
+            try:
+                self.send(path.index)
+                remaining = path.info.st_size
+                while remaining:
+                    data = self.data.read(min(remaining, 1024 * 1024))
+                    if not data:
+                        raise EOFError("Interrupted media transfer")
+                    target.write(data)
+                    remaining -= len(data)
+                if self.data.readline(4) != b"OK\n":
+                    raise EOFError("Incomplete media transfer")
+                target.flush()
+            except BaseException:
+                target.close()
+                raise
+            self.cache.index = path.index
+            self.cache.file = target
+            self.failed = False
+            self.transfers += 1
+            if self.transfers == 1 or self.transfers % 500 == 0:
+                print(f"[remote] {self.transfers:,} media reads", flush=True)
+            return Path(target.name)
+
+    def close(self):
+        if getattr(self.cache, "file", None):
+            self.cache.file.close()
+            self.cache.file = None

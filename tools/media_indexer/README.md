@@ -42,6 +42,49 @@ the same digest and processing profile, videos with complete, timestamp-aligned
 frame hashes, CLIP, face and OCR results do not need the JPEG cache to resume.
 Use `--rerun-stage 2` only if you intend to regenerate those stills.
 
+## Run the entire indexer on an SSH worker
+
+`--host ai` alone moves only inference. Use `remote_index.py` for CPU
+preprocessing, video decoding, matching and database work on a trusted SSH
+host too. The storage machine lists files, serves requested bytes over SSH,
+and handles index transfer. No file server port or reverse login is required.
+Originals, including those requested for decoding, are sensitive: the worker
+receives their bytes and a private copy of the complete index.
+
+For a single-collection index, prepare a **new private job directory** on
+the worker. Use a fresh directory for each independent run. It needs:
+
+- `app/`: matching copies of `remote_index.py`, `remote_media.py`, `main.py`,
+  `acceleration.py`, `video_resume.py`, `index_journal.py`, `managed_pipeline.py`
+  `perceptual.py` and `coherence_client.py`.
+- `runtime/.venv/bin/python`: a uv environment with compatible LanceDB, PyArrow,
+  NumPy, Pillow, OpenCV (headless), PySceneDetect, CPU Torch and tqdm.
+  Run aimgr on the worker's loopback port 18000.
+- `db/`: seed once from the idle local database with `rsync -a --no-owner
+  --no-group`, including the full journal and video cache. Don't overwrite
+  a partially processed worker database with an older seed.
+- An empty directory named after the media root (e.g. `chats/`).
+
+From the storage machine, using absolute paths and the original collection ID:
+
+```sh
+python3 remote_index.py ai /private/job /archive/chats /indexes/iris my_collection --publish
+```
+
+Keep the disk mounted, both hosts awake and the archive unchanged. The
+launcher holds the local writer lock. The worker uses the bulk profile,
+batch size 16 for CLIP and prefetch 4. Each decoder thread keeps at most
+one temporary original. Generated stills remain in the index cache.
+Without `--publish` the result stays on the worker. With it, the launcher
+checks the journal, row keys, ANN tables and transfer, rechecks both local
+inputs, then atomically exchanges directories on Linux, retaining the old
+index alongside the new one. Reopen readers after the exchange.
+If disconnected, repeat with `--resume` and the same private job directory
+to keep the worker's checkpoints. To publish a resumed job, also provide
+`--publish --expected-seed <fingerprint>` using the local index seed printed
+at the start of the original job. Never substitute the fingerprint of a
+different or subsequently modified local database.
+
 ## Select the inference backend
 
 Run from this directory. Keep the same input directory, collection ID and

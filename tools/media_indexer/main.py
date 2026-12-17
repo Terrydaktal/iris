@@ -6183,7 +6183,7 @@ def missing_ann_tables(db, base_table_name: str, records: dict[str, dict[str, An
     return required - existing
 
 
-def main() -> None:
+def main(*, source=None) -> None:
     import fcntl
     from index_journal import Journal
     cfg = parse_args()
@@ -6194,12 +6194,12 @@ def main() -> None:
         fcntl.flock(lock.fileno(),fcntl.LOCK_EX | fcntl.LOCK_NB)
         journal=Journal(cfg)
         with contextlib.closing(journal.db):
-            run_index(cfg,journal)
+            run_index(cfg,journal,source=source)
             if journal.failed_videos:
                 raise RuntimeError(f"{len(journal.failed_videos)} incomplete videos; rerun to retry")
 
 
-def run_index(cfg,journal):
+def run_index(cfg,journal,*,source=None):
     import index_journal
     import managed_pipeline
     api=sys.modules[__name__]
@@ -6219,14 +6219,17 @@ def run_index(cfg,journal):
         raise RuntimeError(f"Input directory does not exist or is not a directory: {cfg.input_dir}")
 
     with TimedStep(f"scan media under {cfg.input_dir}"):
-        if cfg.media_manifest:
+        if source is not None:
+            scan_stats,expected=source.scan(cfg.input_dir),{}
+        elif cfg.media_manifest:
             if cfg.repair_only or cfg.repair_image_masters or cfg.rerun_stages:
                 raise ValueError("Repair and forced rebuilds require a full scan")
             scan_stats,expected=index_journal.manifest_scan(cfg,IMAGE_EXTS|VIDEO_EXTS)
         else:
             scan_stats,expected=discover_media_files(cfg.input_dir),{}
         from remote_media import paired_previews
-        previews = paired_previews(cfg.input_dir,scan_stats)
+        previews = (getattr(source,"previews",set()) if source is not None
+                    else paired_previews(cfg.input_dir,scan_stats))
         media_paths = sorted(scan_stats.keys() - previews)
         if previews:
             print_info(f"[thumbnails] excluding {len(previews):,} verified previews from inference")
