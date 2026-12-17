@@ -214,7 +214,7 @@ impl ImageViewer {
         match mode {
             SearchMode::Filename => {}
             SearchMode::Clip => self.search_clip_now(ctx),
-            SearchMode::Ocr => self.search_ocr_now(ctx),
+            SearchMode::Ocr | SearchMode::SemanticOcr => self.search_ocr_now(mode, ctx),
         }
     }
 
@@ -492,7 +492,7 @@ impl ImageViewer {
             self.submit_advanced_clip(ctx);
             return;
         }
-        if self.semantic_mode == SearchMode::Ocr
+        if self.semantic_mode.is_ocr()
             && let Err(error) = self.advanced_clip.inputs.date_range()
         {
             self.semantic_status = error.to_string();
@@ -511,18 +511,14 @@ impl ImageViewer {
         self.pending_semantic_search_mode = Some(self.semantic_mode);
         self.clear_semantic_results();
         self.semantic_results_mode = None;
-        let mode_label = match self.semantic_mode {
-            SearchMode::Clip => "CLIP",
-            SearchMode::Ocr => "OCR",
-            SearchMode::Filename => "Filename",
-        };
+        let mode_label = self.semantic_mode.label();
         self.semantic_status = format!(
             "Starting {mode_label} search for \"{}\"...",
             self.semantic_query.trim()
         );
         ctx.request_repaint();
 
-        if self.semantic_mode == SearchMode::Ocr
+        if self.semantic_mode.is_ocr()
             && self.db_loaded
             && !self.db_supplemental_loaded
             && !self.db_supplemental_loading
@@ -533,9 +529,7 @@ impl ImageViewer {
                     .to_string();
             return;
         }
-        if !self.db_loaded
-            || (self.semantic_mode == SearchMode::Ocr && !self.db_supplemental_loaded)
-        {
+        if !self.db_loaded || (self.semantic_mode.is_ocr() && !self.db_supplemental_loaded) {
             self.semantic_status = format!(
                 "Loading AI DB for {mode_label} search of \"{}\"...",
                 self.semantic_query.trim()
@@ -758,7 +752,7 @@ impl ImageViewer {
             let started = Instant::now();
             let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
             let rows = crate::app::search::search_index_in_roots(
-                &clip_index,
+                &clip_index.entries,
                 &query_vector,
                 match_threshold,
                 video_only,
@@ -828,7 +822,7 @@ impl ImageViewer {
         self.request_search_action(request, ctx);
     }
 
-    pub(crate) fn search_ocr_now(&mut self, ctx: &egui::Context) {
+    fn search_ocr_now(&mut self, mode: SearchMode, ctx: &egui::Context) {
         let dates = match self.advanced_clip.inputs.date_range() {
             Ok(dates) => dates,
             Err(error) => {
@@ -836,10 +830,7 @@ impl ImageViewer {
                 return;
             }
         };
-        self.cancel_semantic_date_sort();
-        self.semantic_search_generation = self.semantic_search_generation.wrapping_add(1);
-        self.pending_similarity_source = None;
-        self.pending_similarity_label = None;
+        self.invalidate_background_searches();
         let q = self.semantic_query.trim().to_string();
         let folder_scope = self.effective_semantic_folder();
         if q.is_empty() {
@@ -855,26 +846,20 @@ impl ImageViewer {
 
         let match_threshold = self.semantic_match_threshold;
         let video_only = self.semantic_video_only;
-        let indexed_items = indices.ocr_index.entries.len();
         let sift = Arc::clone(&indices.sift_root_by_file);
         let ocr_index = Arc::clone(&indices.ocr_index);
         let folder_scope = folder_scope.to_string();
-        let generation = self.semantic_search_generation.wrapping_add(1);
-        self.semantic_search_generation = generation;
-        self.search_token
-            .store(generation, std::sync::atomic::Ordering::Release);
+        let generation = self.semantic_search_generation;
         let (tx, rx) = std::sync::mpsc::channel();
         self.semantic_search_rx = Some(rx);
         self.clear_semantic_results();
         self.semantic_results_mode = None;
-        self.pending_similarity_source = None;
-        self.pending_similarity_label = None;
-        self.semantic_status = if dates.is_active() {
-            "Searching OCR index and filtering by date..."
+        let date_status = if dates.is_active() {
+            " and filtering by date"
         } else {
-            "Searching OCR index..."
-        }
-        .into();
+            ""
+        };
+        self.semantic_status = format!("Searching {} index{date_status}...", mode.label());
         let ctx_clone = ctx.clone();
         let token = Arc::clone(&self.search_token);
         let diagnostics = self.diagnostics.clone();
@@ -882,14 +867,34 @@ impl ImageViewer {
             let task = diagnostics.task_guard("ocr_search");
             let started = Instant::now();
             let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
-            let mut rows = search_ocr_index(
-                &ocr_index,
-                &q,
-                match_threshold,
-                video_only,
-                &folder_scope,
-                &cancelled,
-            );
+            let (mut rows, indexed_items) = if mode == SearchMode::SemanticOcr {
+                match ocr_index.search_by_meaning(
+                    &q,
+                    match_threshold,
+                    video_only,
+                    &folder_scope,
+                    &cancelled,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if !cancelled() {
+                            let _ = tx.send(Err(format!("Semantic OCR: {error:#}")));
+                            ctx_clone.request_repaint();
+                        }
+                        return;
+                    }
+                }
+            } else {
+                let rows = search_ocr_index(
+                    &ocr_index,
+                    &q,
+                    match_threshold,
+                    video_only,
+                    &folder_scope,
+                    &cancelled,
+                );
+                (rows, ocr_index.entries.len())
+            };
             let before_dates = rows.len();
             if dates.is_active() && !cancelled() {
                 let roots = get_db_roots();
@@ -907,13 +912,13 @@ impl ImageViewer {
                 .then(|| format!("Date range: {}/{before_dates} passed.", rows.len()));
             let _ = tx.send(Ok(SemanticSearchWorkerResult {
                 generation,
-                mode: SearchMode::Ocr,
+                mode,
                 rows: prepare_search_rows(rows, (!video_only).then_some(sift.as_ref()), None),
                 match_threshold,
                 took_ms: started.elapsed().as_millis(),
                 indexed_items,
                 folder_scope,
-                display_label: "OCR".to_string(),
+                display_label: mode.label().to_string(),
                 details,
             }));
             ctx_clone.request_repaint();
@@ -927,7 +932,7 @@ impl ImageViewer {
         let Some(indices) = &self.db_indices else {
             return None;
         };
-        let mut best: Option<(&ClipEntry, f32)> = None;
+        let mut best: Option<(&VectorEntry, f32)> = None;
         for &index in indices.clip_index.by_file.get(row.file_name.as_str())? {
             let entry = &indices.clip_index.entries[index];
             let dt = (entry.timestamp_sec - row.timestamp_sec).abs();
@@ -986,7 +991,7 @@ impl ImageViewer {
             let started = Instant::now();
             let cancelled = || token.load(std::sync::atomic::Ordering::Acquire) != generation;
             let rows = crate::app::search::search_index_in_roots(
-                &clip_index,
+                &clip_index.entries,
                 &query_vector,
                 match_threshold,
                 false,

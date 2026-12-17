@@ -333,10 +333,10 @@ all eligible masters with the current CLIP shortlist:
 UV_CACHE_DIR="/data/.cache/uv" uv run embedimages /path/to/media --rerun-stage 5
 ```
 
-For Iris-only databases, use `--skip-ocr-ann` to skip stages 8b and 8c. This
-leaves any existing OCR vector table alone and does not affect text extraction
-or phrase/word search in Iris. To catch up an existing vector table later, remove
-the flag and pass `--rerun-stage 8b`.
+Keep stages 8b and 8c enabled for Semantic OCR in Iris. Use `--skip-ocr-ann`
+only if you need text extraction and literal word or phrase search without
+updating the semantic vectors. To catch up later, remove the flag and pass
+`--rerun-stage 8b`.
 
 For faster CLIP indexing on GPUs with enough memory, use `--clip-batch-files` to
 batch photos together up to `--clip-batch-size`. The default keeps photo

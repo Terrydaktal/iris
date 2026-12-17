@@ -534,6 +534,7 @@ pub(crate) async fn load_supplemental_database_indices(
     let ocr_index = OcrIndex {
         entries: ocr_entries,
         file_count: ocr_seen.len(),
+        ..Default::default()
     };
 
     for values in similar_by_master.values_mut() {
@@ -645,7 +646,7 @@ pub(crate) async fn load_supplemental_database_indices(
 
 pub(crate) fn parse_batch(
     batch: &RecordBatch,
-    entries: &mut Vec<ClipEntry>,
+    entries: &mut Vec<VectorEntry>,
     dim: &mut Option<usize>,
     seen_files: &mut std::collections::HashSet<String>,
 ) -> Result<()> {
@@ -710,7 +711,7 @@ pub(crate) fn parse_batch(
             } else {
                 timestamps.value(group_idx)
             };
-            entries.push(ClipEntry {
+            entries.push(VectorEntry {
                 file_name: file_name.clone(),
                 is_video: video,
                 timestamp_sec: ts,
@@ -1015,7 +1016,7 @@ pub(crate) fn search_index(
 ) -> Vec<SearchResult> {
     let db_roots = get_db_roots();
     search_index_in_roots(
-        index,
+        &index.entries,
         query,
         min_score,
         video_only,
@@ -1026,7 +1027,7 @@ pub(crate) fn search_index(
 }
 
 pub(crate) fn search_index_in_roots(
-    index: &ClipIndex,
+    entries: &[VectorEntry],
     query: &[f32],
     min_score: f32,
     video_only: bool,
@@ -1035,8 +1036,7 @@ pub(crate) fn search_index_in_roots(
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<SearchResult> {
     let folder = super::paths::FolderMatcher::new(folder_filter, db_roots);
-    let merged = index
-        .entries
+    let merged = entries
         .par_chunks(4096)
         .map(|chunk| {
             let mut local: HashMap<&str, (f32, bool, f32)> = HashMap::new();
@@ -1580,6 +1580,174 @@ pub(crate) fn sort_semantic_results_by_order(
     }
 }
 
+const MINILM_DIM: usize = 384;
+
+fn validate_minilm_vector(vector: &mut [f32]) -> bool {
+    if vector.len() != MINILM_DIM {
+        return false;
+    }
+    let norm = dot(vector, vector).sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return false;
+    }
+    for value in vector {
+        *value /= norm;
+    }
+    true
+}
+
+// Stage 8b keys video stills by their timestamp rounded to milliseconds.
+fn ocr_key(file: &str, seconds: f32) -> (&str, i64) {
+    (file, (f64::from(seconds) * 1000.0).round_ties_even() as i64)
+}
+
+fn parse_ocr_vectors(
+    batch: &RecordBatch,
+    current: &HashMap<(&str, i64), &OcrEntry>,
+    entries: &mut Vec<VectorEntry>,
+) -> Result<()> {
+    let files = string_col(batch, "file_name")?;
+    let texts = string_col(batch, "text")?;
+    let timestamps = batch
+        .column_by_name("timestamp_sec")
+        .context("Missing OCR timestamp")?;
+    let vectors = batch
+        .column_by_name("vector")
+        .and_then(|col| {
+            col.as_any()
+                .downcast_ref::<arrow_array::FixedSizeListArray>()
+        })
+        .context("Expected fixed-size OCR vectors")?;
+    if vectors.value_length() as usize != MINILM_DIM {
+        bail!(
+            "Expected {MINILM_DIM}-dimensional MiniLM vectors, found {}",
+            vectors.value_length()
+        );
+    }
+    let values = vectors
+        .values()
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .context("Expected float32 OCR vectors")?;
+    for row in 0..batch.num_rows() {
+        if files.is_null(row) || texts.is_null(row) || vectors.is_null(row) {
+            continue;
+        }
+        let Some(ts) = float_value(timestamps.as_ref(), row).filter(|ts| ts.is_finite()) else {
+            continue;
+        };
+        let Some(entry) = current.get(&ocr_key(files.value(row), ts)) else {
+            continue;
+        };
+        // --skip-ocr-ann can leave old text in the side table.
+        if entry.text_lower != texts.value(row).trim().to_lowercase() {
+            continue;
+        }
+        let start = vectors.value_offset(row) as usize;
+        if values.null_count() != 0 && values.slice(start, MINILM_DIM).null_count() != 0 {
+            continue;
+        }
+        let mut vector = values.values()[start..start + MINILM_DIM].to_vec();
+        if validate_minilm_vector(&mut vector) {
+            entries.push(VectorEntry {
+                file_name: Arc::clone(&entry.file_name),
+                is_video: entry.is_video,
+                timestamp_sec: entry.timestamp_sec,
+                vector,
+            });
+        }
+    }
+    Ok(())
+}
+
+impl OcrIndex {
+    async fn load_vectors(
+        &self,
+        db_dir: &Path,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<VectorEntry>> {
+        let db = lancedb::connect(db_dir.to_string_lossy().as_ref())
+            .execute()
+            .await?;
+        let name = format!("{MEDIA_INDEX_TABLE}_ocr_ann");
+        let table = db.open_table(&name).execute().await.with_context(|| {
+            format!("Cannot open {name}. Run embedimages --rerun-stage 8b without --skip-ocr-ann")
+        })?;
+        let current = self
+            .entries
+            .iter()
+            .map(|entry| (ocr_key(&entry.file_name, entry.timestamp_sec), entry))
+            .collect();
+        let mut stream = table
+            .query()
+            .select(Select::columns(&[
+                "file_name",
+                "timestamp_sec",
+                "text",
+                "vector",
+            ]))
+            .execute()
+            .await?;
+        let mut entries = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            if cancelled() {
+                bail!("Search superseded");
+            }
+            parse_ocr_vectors(&batch, &current, &mut entries)?;
+        }
+        if entries.is_empty() {
+            bail!(
+                "No current MiniLM vectors. Run embedimages --rerun-stage 8b without --skip-ocr-ann."
+            );
+        }
+        Ok(entries)
+    }
+
+    fn semantic_vectors(&self, cancelled: &impl Fn() -> bool) -> Result<Arc<Vec<VectorEntry>>> {
+        let mut cache = self
+            .vectors
+            .lock()
+            .map_err(|_| anyhow!("OCR vector cache unavailable"))?;
+        if cancelled() {
+            bail!("Search superseded");
+        }
+        if let Some(entries) = cache.as_ref() {
+            return Ok(Arc::clone(entries));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entries = Arc::new(rt.block_on(self.load_vectors(&get_db_dir(), cancelled))?);
+        *cache = Some(Arc::clone(&entries));
+        Ok(entries)
+    }
+
+    pub(crate) fn search_by_meaning(
+        &self,
+        query: &str,
+        min_score: f32,
+        video_only: bool,
+        folder: &str,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<(Vec<SearchResult>, usize)> {
+        let entries = self.semantic_vectors(cancelled)?;
+        let mut vector = super::hashing::embed_ocr_query(query)?;
+        if !validate_minilm_vector(&mut vector) {
+            bail!("Invalid MiniLM query vector (expected {MINILM_DIM} finite values)");
+        }
+        let rows = search_index_in_roots(
+            &entries,
+            &vector,
+            min_score,
+            video_only,
+            folder,
+            &get_db_roots(),
+            cancelled,
+        );
+        Ok((rows, entries.len()))
+    }
+}
+
 pub(crate) fn search_ocr_index(
     index: &OcrIndex,
     query: &str,
@@ -1931,13 +2099,13 @@ mod semantic_date_tests {
     #[test]
     fn clip_search_returns_all_rows_passing_threshold() {
         let entries = (0..501)
-            .map(|index| ClipEntry {
+            .map(|index| VectorEntry {
                 file_name: Arc::<str>::from(format!("image-{index}.jpg")),
                 is_video: false,
                 timestamp_sec: 0.0,
                 vector: vec![0.9, 0.1],
             })
-            .chain(std::iter::once(ClipEntry {
+            .chain(std::iter::once(VectorEntry {
                 file_name: Arc::<str>::from("below-threshold.jpg"),
                 is_video: false,
                 timestamp_sec: 0.0,
@@ -1958,6 +2126,131 @@ mod semantic_date_tests {
     }
 
     #[test]
+    fn semantic_ocr_rejects_invalid_vectors() {
+        assert!(!validate_minilm_vector(&mut [1.0; 32]));
+        assert!(!validate_minilm_vector(&mut [0.0; MINILM_DIM]));
+        assert!(!validate_minilm_vector(&mut [f32::NAN; MINILM_DIM]));
+    }
+
+    #[test]
+    fn semantic_ocr_matches_current_text_and_best_scoped_frame() -> Result<()> {
+        use arrow_array::{FixedSizeListArray, types::Float32Type};
+        let video = "phone/camera/movie.mp4";
+        let image = "phone/camera/photo.jpg";
+        let files = [video, video, video, image, "phone/old/deleted.jpg"];
+        let times = [1.0_f32, 2.001, 3.0, 0.0, 0.0];
+        let ocr: Vec<_> = files[..4]
+            .iter()
+            .zip(times)
+            .map(|(file, timestamp_sec)| OcrEntry {
+                file_name: Arc::from(*file),
+                is_video: *file == video,
+                timestamp_sec,
+                text_lower: "current".to_owned(),
+            })
+            .collect();
+        let current = ocr
+            .iter()
+            .map(|entry| (ocr_key(&entry.file_name, entry.timestamp_sec), entry))
+            .collect();
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [(0., 2.), (3., 4.), (1., 0.), (1., 0.), (1., 0.)].map(|(x, y)| {
+                let mut vector = vec![Some(0.0); MINILM_DIM];
+                vector[0] = Some(x);
+                vector[1] = Some(y);
+                Some(vector)
+            }),
+            MINILM_DIM as i32,
+        );
+        let batch = RecordBatch::try_from_iter([
+            (
+                "file_name",
+                Arc::new(StringArray::from(files.to_vec())) as ArrayRef,
+            ),
+            (
+                "timestamp_sec",
+                Arc::new(Float32Array::from(times.to_vec())) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from(vec![
+                    "Current", "current", "old", "current", "current",
+                ])) as ArrayRef,
+            ),
+            ("vector", Arc::new(vectors) as ArrayRef),
+        ])?;
+        let mut entries = Vec::new();
+        parse_ocr_vectors(&batch, &current, &mut entries)?;
+        assert_eq!(entries.len(), 3);
+        let mut query = vec![0.0; MINILM_DIM];
+        query[0] = 1.0;
+        let search = |threshold, folder: &str, video_only| {
+            search_index_in_roots(
+                &entries,
+                &query,
+                threshold,
+                video_only,
+                folder,
+                &HashMap::new(),
+                &|| false,
+            )
+        };
+        let results = search(0.0, "camera", false);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].file_name, image);
+        assert_eq!(results[1].timestamp_sec, 2.001);
+        assert_eq!(results[1].score, 0.6);
+        assert_eq!(search(0.6, "camera", true).len(), 1);
+        assert!(search(0.61, "camera", true).is_empty());
+        assert!(search(0.0, "other", false).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires IRIS_DB_DIR, indexed OCR vectors and a cached MiniLM model"]
+    fn semantic_ocr_live_search() -> Result<()> {
+        let dir = PathBuf::from(std::env::var("IRIS_DB_DIR")?);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut index = OcrIndex::default();
+        rt.block_on(async {
+            let db = lancedb::connect(dir.to_string_lossy().as_ref())
+                .execute()
+                .await?;
+            let table = db.open_table(MEDIA_INDEX_TABLE).execute().await?;
+            let mut stream = table
+                .query()
+                .select(Select::columns(&[
+                    "file_name",
+                    "is_video",
+                    "skip_processing",
+                    "ocr_groups",
+                ]))
+                .execute()
+                .await?;
+            let mut seen = HashSet::new();
+            while let Some(batch) = stream.try_next().await? {
+                parse_ocr_batch(&batch, &mut index.entries, &mut seen)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        for query in ["electricity bill", "train ticket"] {
+            let start = Instant::now();
+            let (rows, n) = index.search_by_meaning(query, 0.3, false, "", &|| false)?;
+            eprintln!(
+                "{n} current vectors, {} results in {:?}",
+                rows.len(),
+                start.elapsed()
+            );
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|row| row.score >= 0.3));
+            assert!(rows.windows(2).all(|w| w[0].score >= w[1].score));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ocr_search_threshold_filters_by_fraction_of_query_terms() {
         let index = OcrIndex {
             entries: vec![
@@ -1975,6 +2268,7 @@ mod semantic_date_tests {
                 },
             ],
             file_count: 2,
+            ..Default::default()
         };
 
         let rows = search_ocr_index(&index, "word1 word2", 1.0, false, "", &|| false);

@@ -1,9 +1,10 @@
 use super::*;
 
-const SEARCH_MODES: [SearchMode; 3] = [
+const SEARCH_MODES: [SearchMode; 4] = [
     SearchMode::Filename,
     SearchMode::Clip,
     SearchMode::Ocr,
+    SearchMode::SemanticOcr,
 ];
 const RESULT_ORDERS: [(SemanticResultOrder, &str); 3] = [
     (SemanticResultOrder::BestMatch, "Best match"),
@@ -224,7 +225,10 @@ impl ImageViewer {
 
     fn draw_search_modes(&mut self, ui: &mut egui::Ui) {
         for mode in SEARCH_MODES {
-            ui.selectable_value(&mut self.semantic_mode, mode, mode.label());
+            let button = ui.selectable_value(&mut self.semantic_mode, mode, mode.label());
+            if mode == SearchMode::SemanticOcr {
+                button.on_hover_text("Match the meaning of extracted text with MiniLM. Use OCR for literal words or phrases.");
+            }
         }
     }
 
@@ -246,6 +250,7 @@ impl ImageViewer {
             SearchMode::Filename => "Enter a filename or path",
             SearchMode::Clip => "Describe a photo or drop an image",
             SearchMode::Ocr => "Enter text found in an image",
+            SearchMode::SemanticOcr => "Describe the meaning of the text",
         };
         let actions_width =
             button_width(ui, "Search") + if clip { button_width(ui, "Paste") } else { 0.0 };
@@ -302,6 +307,7 @@ impl ImageViewer {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.label(match self.semantic_mode {
+                    SearchMode::SemanticOcr => "Minimum OCR cosine similarity",
                     SearchMode::Ocr => "Minimum OCR word match",
                     _ => "Minimum CLIP match",
                 });

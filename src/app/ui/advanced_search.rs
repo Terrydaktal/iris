@@ -533,7 +533,7 @@ fn run_advanced_clip(
     );
     // Use the exact scoped index search so region filtering is not limited by an ANN shortlist.
     let rows = crate::app::search::search_index_in_roots(
-        index,
+        &index.entries,
         &vector,
         request.clip_threshold,
         request.video_only,
@@ -836,7 +836,7 @@ mod tests {
             ("fixture/2022-02-10.png", 0.85),
         ]
         .into_iter()
-        .map(|(key, score)| ClipEntry {
+        .map(|(key, score)| VectorEntry {
             file_name: Arc::from(key),
             is_video: false,
             timestamp_sec: 0.0,
@@ -944,7 +944,7 @@ mod tests {
             ("fixture/selected/unreadable.png", 0.85),
         ]
         .into_iter()
-        .map(|(key, score)| ClipEntry {
+        .map(|(key, score)| VectorEntry {
             file_name: Arc::from(key),
             is_video: false,
             timestamp_sec: 0.0,

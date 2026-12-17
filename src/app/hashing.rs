@@ -283,12 +283,8 @@ impl EmbeddingWorker {
         })
     }
 
-    fn request(&mut self, image: &Path, flags: &[&str]) -> Result<Value> {
+    fn request(&mut self, request: &Value) -> Result<Value> {
         use std::io::{BufRead, Write};
-        let request = serde_json::json!({
-            "image": image, "clip": flags.contains(&"--clip"),
-            "faces": flags.contains(&"--faces"), "face_details": flags.contains(&"--face-details"),
-        });
         writeln!(self.input, "{request}")?;
         self.input.flush()?;
         let mut reply = String::new();
@@ -306,7 +302,7 @@ impl Drop for EmbeddingWorker {
     }
 }
 
-fn reused_embedding(image: &Path, flags: &[&str]) -> Result<Value> {
+fn reused_embedding(request: Value) -> Result<Value> {
     static WORKER: std::sync::OnceLock<Mutex<Option<EmbeddingWorker>>> = std::sync::OnceLock::new();
     let mut slot = WORKER
         .get_or_init(Default::default)
@@ -321,24 +317,13 @@ fn reused_embedding(image: &Path, flags: &[&str]) -> Result<Value> {
         Some(worker) => worker,
         None => slot.insert(EmbeddingWorker::start()?),
     };
-    let result = worker.request(image, flags);
+    let result = worker.request(&request);
     if result.is_err() {
         // Do not replay an inference after a broken pipe; the GPU process may have crashed.
         *slot = None;
     }
-    result
-}
-
-fn run_on_demand_embedding_helper(image_path: &Path, flags: &[&str]) -> Result<Value> {
-    let payload = if cfg!(unix)
-        && std::env::var_os("IRIS_ON_DEMAND_EMBED_SCRIPT").is_none()
-        && image_path.to_str().is_some()
-    {
-        reused_embedding(image_path, flags)?
-    } else {
-        run_single_embedding(image_path, flags)?
-    };
-    if !payload.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+    let payload = result?;
+    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
         bail!(
             "{}",
             payload
@@ -348,6 +333,26 @@ fn run_on_demand_embedding_helper(image_path: &Path, flags: &[&str]) -> Result<V
         );
     }
     Ok(payload)
+}
+
+pub(crate) fn embed_ocr_query(query: &str) -> Result<Vec<f32>> {
+    let mut payload = reused_embedding(serde_json::json!({"ocr_query": query}))
+        .context("Could not encode OCR query with locally cached all-MiniLM-L6-v2")?;
+    serde_json::from_value(payload["ocr_embedding"].take()).context("Invalid MiniLM query response")
+}
+
+fn run_on_demand_embedding_helper(image_path: &Path, flags: &[&str]) -> Result<Value> {
+    if cfg!(unix)
+        && std::env::var_os("IRIS_ON_DEMAND_EMBED_SCRIPT").is_none()
+        && image_path.to_str().is_some()
+    {
+        reused_embedding(serde_json::json!({
+            "image": image_path, "clip": flags.contains(&"--clip"),
+            "faces": flags.contains(&"--faces"), "face_details": flags.contains(&"--face-details"),
+        }))
+    } else {
+        run_single_embedding(image_path, flags)
+    }
 }
 
 fn run_single_embedding(image_path: &Path, flags: &[&str]) -> Result<Value> {

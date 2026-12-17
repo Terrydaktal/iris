@@ -25,11 +25,12 @@ pub(crate) enum SearchMode {
     Filename,
     Clip,
     Ocr,
+    SemanticOcr,
 }
 
 impl SearchMode {
     pub(crate) fn is_ocr(self) -> bool {
-        matches!(self, Self::Ocr)
+        matches!(self, Self::Ocr | Self::SemanticOcr)
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -37,6 +38,7 @@ impl SearchMode {
             Self::Filename => "Filename",
             Self::Clip => "CLIP",
             Self::Ocr => "OCR",
+            Self::SemanticOcr => "Semantic OCR",
         }
     }
 }
@@ -136,7 +138,7 @@ pub(crate) struct ImageViewState {
 
 pub(crate) struct ClipIndex {
     pub(crate) by_file: HashMap<Arc<str>, Vec<usize>>,
-    pub(crate) entries: Vec<ClipEntry>,
+    pub(crate) entries: Vec<VectorEntry>,
     pub(crate) dim: usize,
     pub(crate) file_count: usize,
 }
@@ -148,13 +150,15 @@ pub(crate) struct FaceIndex {
     pub(crate) file_count: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct OcrIndex {
     pub(crate) entries: Vec<OcrEntry>,
     pub(crate) file_count: usize,
+    pub(crate) vectors: Mutex<Option<Arc<Vec<VectorEntry>>>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct ClipEntry {
+pub(crate) struct VectorEntry {
     pub(crate) file_name: Arc<str>,
     pub(crate) is_video: bool,
     pub(crate) timestamp_sec: f32,

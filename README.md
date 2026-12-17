@@ -80,7 +80,7 @@ Generated local data is ignored by Git, including `target/`, `lancedb/`, Python 
 `src/main.rs` is only the Cargo binary entry point. The Rust desktop application is organized under `src/app/` by responsibility, while keeping the existing `ImageViewer` state shared across the UI feature modules. It provides:
 
 - Folder and file gallery browsing for images and videos.
-- Filename, CLIP, and OCR search modes from one search UI.
+- Filename, CLIP, OCR, and Semantic OCR search modes from one search UI.
 - Optional folder-scoped CLIP/OCR search across indexed collections.
 - Image viewing, video handoff to `mpv`, and folder opening.
 - Comparison mode for two to six selected files, with independent zoom and pan state for each file, plus on-demand SIFT alignment to the first image.
@@ -111,7 +111,7 @@ See [tools/media_indexer/README.md](tools/media_indexer/README.md) for the full 
 
 ### On-Demand Embeddings: `tools/on_demand_embeddings.py`
 
-Used by Iris when a file needs CLIP or face vectors but does not already have them in the database.
+Used by Iris when a file needs CLIP or face vectors but does not already have them in the database. In worker mode it also encodes Semantic OCR queries locally on CPU using the cached `sentence-transformers/all-MiniLM-L6-v2` model. The worker exits after 30 seconds of inactivity.
 
 Example output:
 
@@ -364,14 +364,16 @@ UV_CACHE_DIR="/data/.cache/uv" uv run embedimages /path/to/media \
 
 ## Search Behavior
 
-Filename, CLIP, and OCR share one search UI in Iris.
+Filename, CLIP, OCR, and Semantic OCR share one search UI in Iris.
 
 - Filename search scans the visible filesystem tree. Folder tiles appear as filenames are discovered, with thumbnails loaded only for visible tiles while the scan continues in the background. The completed folder list uses descending path order. Simply browsing a folder in Filename mode does not load the AI index; database-backed viewing and search actions load it when needed.
 - CLIP search scores embeddings loaded from LanceDB and can search by text, pasted image, or image path. Drop a local file into the CLIP or Filename search field to fill in its path, then press Enter. On Wayland, CLIP search also accepts a dragged image when the source offers image data instead of a path.
 - **Advanced** adds filters below the regular CLIP or OCR controls. Enter **From** and **Through** dates (`YYYY-MM-DD`), or pick them from the calendars. Both dates are inclusive, and either can be left blank. Iris uses the earliest available EXIF, filesystem creation or modification, or recognized filename date. Files with no known date are excluded when a bound is set.
 - In CLIP, use the normal search field for a description or search image. Advanced also lets you supply an optional **Required crop**. Iris applies the folder, CLIP threshold and date filters before testing the crop, then shows verified matches as it finds them in descending CLIP-score order. Changing the CLIP cutoff restarts a running advanced CLIP search. **Min region match** is a separate correlation threshold (80% by default). A video is checked against its best CLIP-matching indexed still rather than every frame. Enable **Top third only** for headers or status bars.
 - Advanced region search uses OpenCV and Pillow from the media indexer's existing Python environment. It reads source images on demand, so broad searches can be slow on a hard drive. Narrow the folder or raise the CLIP threshold to check fewer files. No database rebuild or thumbnail cache is required.
-- OCR search supports normal multi-term matching and quoted exact phrases.
+- **OCR** matches words or quoted exact phrases in extracted text.
+- **Semantic OCR** matches meaning rather than literal words. For example, try `electricity bill` to find a screenshot about power charges. **Min match** is cosine similarity, not word coverage. Start around 30% and adjust. Folder, **Videos only**, date range and ordering work as in OCR. Each video uses its best matching indexed still.
+- On the first Semantic OCR search, Iris loads the 384-dimensional vectors from `media_index_ocr_ann` into memory and checks them against the current text and timestamps. It scores all eligible vectors rather than using an approximate shortlist. If you skipped vector maintenance with `--skip-ocr-ann`, rerun the indexer with `--rerun-stage 8b` without the skip flag, then reopen Iris. The query model must be in the local Hugging Face cache and match the model used for indexing.
 - CLIP and OCR searches retrieve every indexed result meeting the `Min match` threshold; there is no fixed 500-result cap. The existing gallery display still collapses images from the same SIFT duplicate group to one representative. The default is `0%`, matching the previous behavior. CLIP uses its similarity score, while OCR uses the fraction of query words found (quoted phrases count as an exact match).
 - Folder scope can be blank for all indexed folders, an absolute path, a collection-relative path, a partial path section, or a single folder segment.
 

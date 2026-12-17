@@ -338,7 +338,7 @@ impl ImageViewer {
                                             path: path.clone(),
                                             is_video: result.is_video,
                                             score_label: Some(match self.semantic_mode {
-                                                SearchMode::Clip => format!(
+                                                SearchMode::Clip | SearchMode::SemanticOcr => format!(
                                                     "{:.0}% Match",
                                                     (result.score * 100.0).clamp(0.0, 100.0)
                                                 ),

@@ -373,10 +373,7 @@ impl ImageViewer {
                 self.db_indices = Some(DatabaseIndices {
                     clip_index: Arc::new(loaded.index),
                     face_index: Arc::default(),
-                    ocr_index: Arc::new(OcrIndex {
-                        entries: Vec::new(),
-                        file_count: 0,
-                    }),
+                    ocr_index: Arc::default(),
                     clip_embedded_files: Arc::new(loaded.embedded_files),
                     ocr_embedded_files: Arc::new(HashSet::new()),
                     similar_by_master: HashMap::new(),
@@ -456,6 +453,12 @@ impl ImageViewer {
             }
             Ok(DatabaseLoadMessage::SupplementalReady(Err(err))) => {
                 self.db_supplemental_loading = false;
+                if self
+                    .pending_semantic_search_mode
+                    .is_some_and(SearchMode::is_ocr)
+                {
+                    self.pending_semantic_search_mode = None;
+                }
                 self.semantic_status = format!(
                     "CLIP is ready, but supplemental database indexes failed to load: {err}"
                 );

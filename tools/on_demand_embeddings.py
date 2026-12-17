@@ -138,8 +138,25 @@ class EmbeddingModels:
         self.managed = indexer.remote.Coherence() if backend == "aimgr" else None
         self.clip = None
         self.face = None
+        self.ocr_query_model = None
 
     def request(self, request):
+        if "ocr_query" in request:
+            query = request["ocr_query"].strip()
+            if not query:
+                raise ValueError("Empty OCR query")
+            # Keep search text local, even when image inference uses aimgr.
+            if self.ocr_query_model is None:
+                from sentence_transformers import SentenceTransformer
+
+                self.ocr_query_model = SentenceTransformer(
+                    self.api.remote.MINILM, device="cpu", local_files_only=True
+                )
+            vector = self.ocr_query_model.encode(
+                query, normalize_embeddings=True, show_progress_bar=False
+            )
+            return dict(ok=True, ocr_embedding=vector.tolist())
+
         path = Path(request["image"]).expanduser()
         if not path.is_file():
             raise FileNotFoundError(f"image does not exist: {path}")

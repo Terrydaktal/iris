@@ -1186,7 +1186,7 @@ def parse_args() -> AppConfig:
         help="Run requested repair steps and exit without face/CLIP/OCR processing.",
     )
     parser.add_argument('--clip-batch-files', action='store_true', help='Combine single-frame photos in a CLIP batch (uses more GPU memory).')
-    parser.add_argument('--skip-ocr-ann', action='store_true', help='Skip OCR vector updates; Iris searches the extracted text directly.')
+    parser.add_argument('--skip-ocr-ann', action='store_true', help='Skip Semantic OCR vector updates; literal OCR search still works.')
     args = parser.parse_args()
     if args.clip_batch_size < 1:
         parser.error("--clip-batch-size must be positive")

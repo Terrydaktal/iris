@@ -72,7 +72,7 @@ pub(crate) use metadata::{
     run_metadata_worker,
 };
 pub(crate) use model::{
-    ClipEntry, ClipIndex, ClipTextEncoder, CropDragMode, DEFAULT_MATCH_THRESHOLD, DatabaseIndices,
+    ClipIndex, ClipTextEncoder, CropDragMode, DEFAULT_MATCH_THRESHOLD, DatabaseIndices,
     DatabaseLoadMessage, DuplicateDateIndex, FaceComparisonResult, FaceDetail, FaceEntry,
     FaceIndex, FilenameSearchWorkerResult, FlatRefreshResult, GalleryFilterKey,
     GalleryImageSnapshot, GalleryIndices, GallerySelection, ImageEditor, ImageViewState,
@@ -80,7 +80,7 @@ pub(crate) use model::{
     OnDemandEmbedResult, OpenRequest, PendingSearchRequest, SearchMode, SearchResult,
     SearchSnapshot, SemanticDateSortWorkerResult, SemanticResultOrder, SemanticSearchWorkerResult,
     ShutdownCleanup, SidePanelMode, SiftAlignAllResult, SiftInfo, SiftRepairResult, SimilarFile,
-    SupplementalDbData, VideoFramePhash,
+    SupplementalDbData, VectorEntry, VideoFramePhash,
 };
 #[cfg(test)]
 pub(crate) use paths::file_matches_folder;
