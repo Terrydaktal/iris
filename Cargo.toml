@@ -9,6 +9,8 @@ default = []
 diagnostics = []
 
 [dependencies]
+sha2 = "0.10"
+rusqlite = { version = "0.31", features = ["bundled"] }
 eframe = "0.33.3"
 egui_extras = { version = "0.33.3", features = ["all_loaders", "datepicker"] }
 image = { version = "0.25.10", features = ["jpeg", "png", "webp", "bmp", "gif", "tiff", "avif"] }

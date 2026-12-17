@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+
 const IMAGE_WORKERS: usize = 4;
 const VIDEO_WORKERS: usize = 1;
 const INDEXED_VIDEO_WORKERS: usize = 1;
@@ -97,6 +98,18 @@ struct PreviewKey {
     style: ThumbnailStyle,
 }
 
+fn preview_key(path: &Path, timestamp: f32, style: ThumbnailStyle) -> PreviewKey {
+    PreviewKey {
+        path: path.to_owned(),
+        style,
+        moment_ms: if is_video_path(path) {
+            (f64::from(timestamp) * 1000.).round() as u64
+        } else {
+            0
+        },
+    }
+}
+
 struct PreviewRequest {
     key: PreviewKey,
     size: ThumbnailSize,
@@ -106,12 +119,15 @@ struct PreviewRequest {
 }
 
 struct ThumbnailJob {
+    offline: bool,
     request: PreviewRequest,
     is_video: bool,
     cancelled: Arc<AtomicBool>,
 }
 
 struct LoadedTexture {
+    stamp: Option<super::preview_store::Stamp>,
+    offline: bool,
     texture: egui::TextureHandle,
     width: u32,
     last_seen: u64,
@@ -202,6 +218,7 @@ impl ThumbnailQueue {
             let cancelled = Arc::new(AtomicBool::new(false));
             self.active.insert(key.clone(), Arc::clone(&cancelled));
             jobs.push(ThumbnailJob {
+                offline: false,
                 request,
                 is_video,
                 cancelled,
@@ -314,8 +331,9 @@ pub(crate) struct ThumbnailLoader {
     rx: mpsc::Receiver<ThumbnailResult>,
 }
 
-const MAX_TEXTURES: usize = 512;
-const MAX_PIXELS: usize = MAX_TEXTURES * 260 * 320;
+const MAX_TEXTURES: usize = 2048;
+// Bound RGBA upload storage independently of tile count and display scale.
+const MAX_PIXELS: usize = 96 * 1024 * 1024;
 
 impl Default for ThumbnailLoader {
     fn default() -> Self {
@@ -345,6 +363,11 @@ impl Drop for ThumbnailLoader {
 }
 
 impl ThumbnailLoader {
+    pub(crate) fn offline(&self, path: &Path, timestamp: f32) -> bool {
+        self.textures
+            .get(&preview_key(path, timestamp, ThumbnailStyle::Gallery))
+            .is_some_and(|t| t.offline)
+    }
     pub(crate) fn tile(
         &mut self,
         path: &Path,
@@ -358,21 +381,19 @@ impl ThumbnailLoader {
             ThumbnailPlacement::Gallery { row, bytes } => (ThumbnailStyle::Gallery, row, bytes),
             ThumbnailPlacement::Sidebar => (ThumbnailStyle::Sidebar, 0, None),
         };
-        let moment_ms = if is_video_path(path) {
-            (f64::from(timestamp) * 1000.0).round() as u64
-        } else {
-            0
-        };
-        let key = PreviewKey {
-            path: path.to_path_buf(),
-            moment_ms,
-            style,
-        };
+        let key = preview_key(path, timestamp, style);
         self.visible.insert(key.clone());
         let size = thumbnail_size(points * ctx.pixels_per_point(), style);
         let old = self.textures.get_mut(&key).map(|loaded| {
             loaded.last_seen = self.frame;
-            (loaded.texture.clone(), loaded.width)
+            (
+                loaded.texture.clone(),
+                if loaded.offline || loaded.stamp.is_some() {
+                    u32::MAX
+                } else {
+                    loaded.width
+                },
+            )
         });
         if let Some((texture, _)) = old.as_ref().filter(|(_, width)| *width >= size.width) {
             return PreviewTile::Ready(texture.clone());
@@ -466,7 +487,9 @@ impl ThumbnailLoader {
     }
 
     pub(crate) fn in_flight(&self) -> usize {
-        self.queue.image_jobs + self.queue.video_jobs
+        self.queue.image_jobs
+            + self.queue.video_jobs
+            + self.queue.indexed_video_jobs
     }
 
     pub(crate) fn begin_frame(&mut self, ctx: &egui::Context) {
@@ -479,21 +502,7 @@ impl ThumbnailLoader {
             let key = job.request.key;
             match image {
                 Ok(image) => {
-                    self.failures.remove(&key);
-                    self.pixels += image.size[0] * image.size[1];
-                    let texture = ctx.load_texture(
-                        key.path.to_string_lossy(),
-                        image,
-                        egui::TextureOptions::default(),
-                    );
-                    let entry = LoadedTexture {
-                        texture,
-                        width: job.request.size.width,
-                        last_seen: self.frame,
-                    };
-                    if let Some(old) = self.textures.insert(key, entry) {
-                        self.pixels -= old.texture.size()[0] * old.texture.size()[1];
-                    }
+                    self.install(ctx, key, job.request.size.width, image, job.offline, None);
                 }
                 Err(error) => {
                     let attempts = self.failures.get(&key).map_or(1, |old| old.attempts + 1);
@@ -503,6 +512,34 @@ impl ThumbnailLoader {
                         .insert(key, FailedPreview { attempts, retry_at });
                 }
             }
+        }
+    }
+
+    fn install(
+        &mut self,
+        ctx: &egui::Context,
+        key: PreviewKey,
+        width: u32,
+        image: egui::ColorImage,
+        offline: bool,
+        stamp: Option<super::preview_store::Stamp>,
+    ) {
+        self.failures.remove(&key);
+        self.pixels += image.size[0] * image.size[1];
+        let texture = ctx.load_texture(
+            key.path.to_string_lossy(),
+            image,
+            egui::TextureOptions::default(),
+        );
+        let entry = LoadedTexture {
+            offline,
+            texture,
+            width,
+            last_seen: self.frame,
+            stamp,
+        };
+        if let Some(old) = self.textures.insert(key, entry) {
+            self.pixels -= old.texture.size()[0] * old.texture.size()[1];
         }
     }
 
@@ -559,49 +596,67 @@ impl ThumbnailLoader {
             let ctx = ctx.clone();
             let diagnostics = diagnostics.clone();
             let stills = Arc::clone(&self.stills);
-            if let Some(name) = job.request.indexed_video.clone() {
-                let db_dir = get_db_dir();
-                spawn_preview_io(&db_dir.clone(), move || {
-                    if job.cancelled.load(Ordering::Relaxed) {
-                        send_result(&tx, &ctx, job, Err(PreviewFailure::Io));
-                        return;
-                    }
-                    let key = (name.clone(), job.request.key.moment_ms);
-                    let cached = stills
-                        .lock()
-                        .ok()
-                        .and_then(|cache| cache.get(&key).cloned());
-                    let still = cached.unwrap_or_else(|| {
-                        let path = resolve_media_path(
-                            &get_db_roots(),
-                            &db_dir,
-                            &name,
-                            job.request.key.moment_ms as f32 / 1000.0,
-                        )
-                        .ok()
-                        .filter(|path| !is_video_path(path));
-                        if let Ok(mut cache) = stills.lock() {
-                            if cache.len() >= 4096 {
-                                cache.clear();
-                            }
-                            cache.insert(key, path.clone());
+            let upgrading = self.textures.contains_key(&job.request.key);
+            rayon::spawn(move || {
+                let mut job = job;
+                if !upgrading
+                    && !job.cancelled.load(Ordering::Relaxed)
+                    && let Some((image, offline)) =
+                        super::preview_store::get(&job.request.key.path, job.request.key.moment_ms)
+                    && (offline || job.request.size.width <= 384)
+                {
+                    job.offline = offline;
+                    let tile = to_thumbnail(image, job.request.size);
+                    send_result(&tx, &ctx, job, Ok(tile));
+                    return;
+                }
+                if let Some(name) = job.request.indexed_video.clone() {
+                    let db_dir = get_db_dir();
+                    spawn_preview_io(&db_dir.clone(), move || {
+                        if job.cancelled.load(Ordering::Relaxed) {
+                            send_result(&tx, &ctx, job, Err(PreviewFailure::Io));
+                            return;
                         }
-                        path
-                    });
-                    if let Some(still) = still {
-                        spawn_preview_io(&still.clone(), move || {
-                            match read_thumbnail_input(&still, job.request.size, &job.cancelled) {
-                                Ok(input) => decode_thumbnail(job, Ok(input), tx, ctx, diagnostics),
-                                Err(_) => read_source_thumbnail(job, tx, ctx, diagnostics),
+                        let key = (name.clone(), job.request.key.moment_ms);
+                        let cached = stills
+                            .lock()
+                            .ok()
+                            .and_then(|cache| cache.get(&key).cloned());
+                        let still = cached.unwrap_or_else(|| {
+                            let path = resolve_media_path(
+                                &get_db_roots(),
+                                &db_dir,
+                                &name,
+                                job.request.key.moment_ms as f32 / 1000.0,
+                            )
+                            .ok()
+                            .filter(|path| !is_video_path(path));
+                            if let Ok(mut cache) = stills.lock() {
+                                if cache.len() >= 4096 {
+                                    cache.clear();
+                                }
+                                cache.insert(key, path.clone());
                             }
+                            path
                         });
-                    } else {
-                        read_source_thumbnail(job, tx, ctx, diagnostics);
-                    }
-                });
-            } else {
-                read_source_thumbnail(job, tx, ctx, diagnostics);
-            }
+                        if let Some(still) = still {
+                            spawn_preview_io(&still.clone(), move || {
+                                match read_thumbnail_input(&still, job.request.size, &job.cancelled)
+                                {
+                                    Ok(input) => {
+                                        decode_thumbnail(job, Ok(input), tx, ctx, diagnostics)
+                                    }
+                                    Err(_) => read_source_thumbnail(job, tx, ctx, diagnostics),
+                                }
+                            });
+                        } else {
+                            read_source_thumbnail(job, tx, ctx, diagnostics);
+                        }
+                    });
+                } else {
+                    read_source_thumbnail(job, tx, ctx, diagnostics);
+                }
+            });
         }
         missing || settling.is_some()
     }
@@ -672,7 +727,16 @@ fn decode_thumbnail(
             Err(PreviewFailure::Io)
         } else {
             decode_thumbnail_input(input, size, &job.cancelled)
-                .map(|image| to_thumbnail(image, size))
+                .map(|image| {
+                    if size.width <= 384 || job.request.key.moment_ms != 0 {
+                        super::preview_store::put(
+                            &job.request.key.path,
+                            job.request.key.moment_ms,
+                            &image,
+                        );
+                    }
+                    to_thumbnail(image, size)
+                })
                 .ok_or(PreviewFailure::Decode)
         };
         task.complete();
@@ -951,6 +1015,8 @@ mod tests {
             loader.textures.insert(
                 key,
                 LoadedTexture {
+                    stamp: None,
+                    offline: false,
                     texture,
                     width: 130,
                     last_seen: index as u64,

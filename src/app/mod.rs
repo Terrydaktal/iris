@@ -31,6 +31,7 @@ mod editor_ink;
 mod formatting;
 mod hashing;
 mod media_scan;
+mod preview_store;
 mod metadata;
 mod model;
 mod paths;
