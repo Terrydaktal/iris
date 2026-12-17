@@ -186,7 +186,7 @@ impl ImageViewer {
             .max(1.0);
         let search_id = ui.make_persistent_id("gallery_search_query");
         let folder_id = ui.make_persistent_id("gallery_search_folder");
-        if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
+        if self.semantic_mode != SearchMode::Filename {
             let focus_jump = ui.memory(|memory| {
                 if memory.has_focus(search_id) {
                     Some((egui::Modifiers::NONE, folder_id))
@@ -211,293 +211,11 @@ impl ImageViewer {
         }
 
         ui.vertical(|ui| {
-            // Dynamic Database Mapping Check & Auto Lazy Load
-            let default_scope = self.default_semantic_folder().to_string_lossy().to_string();
-            let effective_scope = self.effective_semantic_folder();
-            let scope_has_db = self.folder_has_db_mappings(&effective_scope);
-            let has_db = self.current_folder_has_db_mappings();
-            if (self.semantic_mode == SearchMode::Clip || self.semantic_mode == SearchMode::Ocr) && !self.db_loaded && !self.db_loading {
-                self.start_lazy_db_load(ctx);
-            }
-            let clip_mode = self.semantic_mode == SearchMode::Clip;
-            let (clip_paste_shortcut_pressed, clip_pasted_text) = if clip_mode {
-                clipboard_paste_signal(ui)
-            } else {
-                (false, None)
-            };
-            if clip_mode {
-                if let Some(text) = clip_pasted_text.as_deref() {
-                    if image_path_from_pasted_text(text).is_some() {
-                        self.search_clip_from_clipboard_image(ui.ctx(), Some(text), false);
-                    } else if clip_paste_shortcut_pressed {
-                        self.search_clip_from_clipboard_image(ui.ctx(), Some(text), true);
-                    } else {
-                        self.search_clip_from_clipboard_image(ui.ctx(), Some(text), false);
-                    }
-                } else if clip_paste_shortcut_pressed {
-                    self.search_clip_from_clipboard_image(ui.ctx(), None, true);
-                }
-            }
+            let advanced = self.draw_gallery_search_controls(ui, viewport_width, search_id, folder_id);
 
-            // Toolbar Controls
-            let old_mode = self.semantic_mode;
-            let old_advanced = self.advanced_clip.inputs.enabled;
-            let old_result_order = self.semantic_result_order;
-            ui.horizontal(|ui| {
-                ui.label("Mode:");
-                ui.selectable_value(&mut self.semantic_mode, SearchMode::Filename, "Filename");
-                ui.selectable_value(&mut self.semantic_mode, SearchMode::Clip, "CLIP");
-                ui.selectable_value(&mut self.semantic_mode, SearchMode::Ocr, "OCR");
-                if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
-                    ui.toggle_value(&mut self.advanced_clip.inputs.enabled, "Advanced");
-                }
-
-                ui.add_space(12.0);
-                ui.checkbox(&mut self.semantic_video_only, "Videos only");
-                ui.weak(format!(
-                    "Thumbs {:.0}%",
-                    self.gallery_thumbnail_scale * 100.0
-                ))
-                .on_hover_text("Hold Ctrl and scroll over the gallery to resize thumbnails.");
-
-                ui.separator();
-                let selected_count = self.selected_grid_items.len();
-                let selected_sift_count = self.selected_sift_file_names().len();
-                let repair_label = if self.sift_repair_running {
-                    "Repairing SIFT..."
-                } else {
-                    "Repair selected SIFT"
-                };
-                if ui
-                    .add_enabled(
-                        has_db && !self.sift_repair_running && selected_sift_count >= 2,
-                        egui::Button::new(repair_label),
-                    )
-                    .clicked()
-                {
-                    self.start_selected_sift_repair(ctx);
-                }
-                if ui
-                    .add_enabled(
-                        has_db && !self.sift_repair_running && selected_sift_count >= 2,
-                        egui::Button::new("Compare selected SIFT"),
-                    )
-                    .clicked()
-                {
-                    self.start_selected_sift_compare(ctx);
-                }
-                let face_label = if self.face_compare_running {
-                    "Comparing faces..."
-                } else {
-                    "Compare selected faces"
-                };
-                if ui
-                    .add_enabled(
-                        !self.face_compare_running && selected_count == 2,
-                        egui::Button::new(face_label),
-                    )
-                    .on_hover_text(
-                        "Compare two photos, or find the video frame whose face best matches a selected photo.",
-                    )
-                    .clicked()
-                {
-                    self.start_selected_face_compare(ctx);
-                }
-                if ui
-                    .add_enabled(
-                        !self.sift_repair_running && selected_count > 0,
-                        egui::Button::new("Clear selected"),
-                    )
-                    .clicked()
-                {
-                    self.selected_grid_items.clear();
-                    self.semantic_status = "Selection cleared.".to_string();
-                }
-                if selected_count > 0 || self.sift_repair_running {
-                    ui.weak(format!("{selected_count} selected (Ctrl-click tiles to toggle)"));
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        self.start_recursive_scan();
-                    }
-                });
-            });
-            if self.semantic_mode != old_mode {
-                self.semantic_results_mode = None;
-                self.pending_semantic_search_mode = None;
-            }
-            if (self.semantic_mode != old_mode || self.advanced_clip.inputs.enabled != old_advanced)
-                && self.advanced_clip.busy()
-            {
-                self.invalidate_background_searches();
-                self.pending_semantic_search_mode = None;
-                self.semantic_status = "Advanced CLIP search cancelled.".into();
-            }
-            ui.add_space(6.0);
-
-            let advanced = matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr)
-                && self.advanced_clip.inputs.enabled;
-            let mut submit = false;
-            let mut apply_cutoff = false;
-            ui.horizontal_wrapped(|ui| {
-                let hint = match self.semantic_mode {
-                    SearchMode::Filename => "Filter by filename or drop a file...",
-                    SearchMode::Clip => "Describe a photo, paste an image, or drop a file",
-                    SearchMode::Ocr => "Type word/text found inside the image",
-                };
-
-                ui.label("Search:");
-                let search_resp = ui.add(egui::TextEdit::singleline(&mut self.semantic_query)
-                    .id(search_id)
-                    .hint_text(hint)
-                    .desired_width(320.0));
-                if self.semantic_mode != SearchMode::Ocr
-                    && let Some(path) = self.desktop.search_drop_path(&search_resp, self.semantic_mode == SearchMode::Clip)
-                {
-                    self.semantic_query = path;
-                    search_resp.request_focus();
-                    ctx.request_repaint();
-                }
-                let enter_pressed = text_edit_enter_pressed(&search_resp);
-
-                ui.add_space(8.0);
-                if self.semantic_mode == SearchMode::Clip && ui.button("Paste Image").clicked() {
-                    self.search_clip_from_clipboard_image(ui.ctx(), None, true);
-                }
-                if self.semantic_mode == SearchMode::Clip {
-                    ui.add_space(8.0);
-                }
-                if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
-                    let live_cutoff = advanced && self.semantic_mode == SearchMode::Clip;
-                    let mut threshold_percent = self.semantic_match_threshold * 100.0;
-                    let threshold_response = ui.add(
-                        egui::Slider::new(&mut threshold_percent, 0.0..=100.0)
-                            .text(if self.semantic_mode == SearchMode::Clip { "Min CLIP match" } else { "Min match" })
-                            .suffix("%")
-                            .update_while_editing(!live_cutoff)
-                            .step_by(1.0),
-                    );
-                    if threshold_response.changed() {
-                        self.semantic_match_threshold =
-                            (threshold_percent / 100.0).clamp(0.0, 1.0);
-                    }
-                    apply_cutoff = live_cutoff && (threshold_response.drag_stopped()
-                        || (threshold_response.changed() && !threshold_response.is_pointer_button_down_on()));
-                    threshold_response.on_hover_text(if live_cutoff {
-                        "Only candidates at or above this CLIP percentage are checked against advanced filters. Changing this cutoff restarts a running advanced CLIP search."
-                    } else {
-                        "Applied when Search is pressed. OCR uses the fraction of query words matched."
-                    });
-                }
-
-                if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
-                    ui.add_space(8.0);
-                    ui.label("Order:");
-                    egui::ComboBox::from_id_salt("semantic-result-order")
-                        .selected_text(match self.semantic_result_order {
-                            SemanticResultOrder::BestMatch => "Best match",
-                            SemanticResultOrder::DateDescending => "Date: newest first",
-                            SemanticResultOrder::DateAscending => "Date: oldest first",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.semantic_result_order,
-                                SemanticResultOrder::BestMatch,
-                                "Best match",
-                            );
-                            ui.selectable_value(
-                                &mut self.semantic_result_order,
-                                SemanticResultOrder::DateDescending,
-                                "Date: newest first",
-                            );
-                            ui.selectable_value(
-                                &mut self.semantic_result_order,
-                                SemanticResultOrder::DateAscending,
-                                "Date: oldest first",
-                            );
-                        });
-                }
-
-                ui.add_space(8.0);
-                submit = ui.button("Search").clicked() || enter_pressed;
-                if self.advanced_clip.busy() && ui.button("Cancel").clicked() {
-                    self.invalidate_background_searches();
-                    self.pending_semantic_search_mode = None;
-                    self.semantic_status = "Advanced CLIP search cancelled.".into();
-                }
-            });
-            if self.semantic_result_order != old_result_order && !self.advanced_clip.busy() {
-                let rows = if advanced {
-                    Arc::clone(&self.semantic_results)
-                } else {
-                    self.take_semantic_results()
-                };
-                if rows.is_empty() {
-                    self.cancel_semantic_date_sort();
-                } else {
-                    let mode = self.semantic_results_mode.unwrap_or(self.semantic_mode);
-                    let status = format!("Reordering {} existing result(s).", rows.len());
-                    self.apply_semantic_result_order(
-                        rows,
-                        mode,
-                        status,
-                        false, ctx,
-                    );
-                }
-            }
-            if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
-                ui.add_space(6.0);
-                let mut folder_enter_pressed = false;
-                ui.horizontal(|ui| {
-                    ui.label("Folder:");
-                    let scope_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.semantic_folder)
-                            .id(folder_id)
-                            .hint_text("Blank = all indexed folders, or enter indexed folder path")
-                            .desired_width(520.0),
-                    );
-                    folder_enter_pressed = text_edit_enter_pressed(&scope_resp);
-                    if scope_resp.hovered() {
-                        scope_resp.on_hover_text(
-                            "Use an absolute filesystem path or a database-style path like collection_id/sub/folder. Leave blank to search across all indexed folders."
-                        );
-                    }
-                    if ui.button("Use current").clicked() {
-                        self.semantic_folder = default_scope.clone();
-                    }
-                    if ui.button("Clear").clicked() {
-                        self.semantic_folder.clear();
-                    }
-                });
-                submit |= folder_enter_pressed;
-                let scope_label = if self.semantic_folder.trim().is_empty() {
-                    "Active scope: all indexed folders".to_string()
-                } else {
-                    format!("Active scope: {effective_scope}")
-                };
-                ui.weak(scope_label);
-                if !scope_has_db {
-                    ui.weak("The selected scope is not inside a mapped database collection root.");
-                }
-            }
-            if advanced {
-                submit |= self.draw_advanced_search_inputs(ui);
-            }
-            if submit {
-                self.submit_semantic_search(ctx);
-            } else if apply_cutoff {
-                self.reapply_advanced_cutoff(ctx);
-            }
-            ui.add_space(8.0);
-
-            let is_active_semantic_search = match self.semantic_mode {
-                SearchMode::Filename => false,
-                SearchMode::Clip | SearchMode::Ocr => {
-                    self.semantic_results_mode == Some(self.semantic_mode)
-                }
-            };
-            let search_pending = matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr)
+            let is_active_semantic_search = self.semantic_mode != SearchMode::Filename
+                && self.semantic_results_mode == Some(self.semantic_mode);
+            let search_pending = self.semantic_mode != SearchMode::Filename
                 && (self.pending_semantic_search_mode == Some(self.semantic_mode)
                     || self.pending_search_request.is_some()
                     || self.on_demand_embed_rx.is_some()
@@ -512,42 +230,15 @@ impl ImageViewer {
                 self.cached_gallery_indices()
             };
 
-            // Status message label
-            ui.horizontal(|ui| {
-                let show_sift_status = self.sift_repair_running
-                    || self.semantic_status.starts_with("SIFT repair")
-                    || self.semantic_status.starts_with("Running SIFT")
-                    || self.semantic_status.starts_with("Loading database index before SIFT")
-                    || self.semantic_status.starts_with("Select at least")
-                    || self.semantic_status.contains("selected")
-                    || self.semantic_status.starts_with("Only indexed");
-                if show_sift_status {
-                    if self.sift_repair_running {
-                        ui.add(egui::Spinner::new().size(14.0));
-                    }
-                    ui.weak(&self.semantic_status);
-                } else if search_pending || self.db_loading
-                    && matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr)
-                {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    ui.weak(&self.semantic_status);
-                } else if is_active_semantic_search {
-                    ui.weak(&self.semantic_status);
-                } else if matches!(self.semantic_mode, SearchMode::Clip | SearchMode::Ocr) {
-                    ui.weak(&self.semantic_status);
-                } else if self.grid_loading {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    ui.weak(format!("Scanning subdirectories... {} files found", self.recursive_images.len()));
-                } else {
-                    let label = if self.semantic_video_only { "videos" } else { "items" };
-                    ui.weak(format!("{} {} found in this folder", filtered_images.len(), label));
-                }
-            });
+            let show_live_results =
+                advanced && self.semantic_mode == SearchMode::Clip && is_active_semantic_search;
+            if !search_pending || show_live_results {
+                self.draw_gallery_search_status(ui, search_pending, filtered_images.len());
+            }
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(8.0);
 
-            let show_live_results = advanced && self.semantic_mode == SearchMode::Clip && is_active_semantic_search;
             if search_pending && !show_live_results {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {

@@ -528,6 +528,9 @@ impl eframe::App for ImageViewer {
         }
 
         // Keyboard handling
+        let gallery_popup_id = egui::Id::new("iris-gallery-popup-open");
+        let gallery_popup_was_open =
+            ctx.data_mut(|data| data.remove_temp::<bool>(gallery_popup_id).unwrap_or(false));
         if !ctx.wants_keyboard_input() {
             let mut open_file_requested = false;
             let mut compare_paths_requested = false;
@@ -579,7 +582,7 @@ impl eframe::App for ImageViewer {
                 if i.key_pressed(egui::Key::Q) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if i.key_pressed(egui::Key::Escape) {
+                if i.key_pressed(egui::Key::Escape) && !(self.show_grid && gallery_popup_was_open) {
                     if self.image_editor.is_some() {
                         self.image_editor = None;
                     } else if self.show_home_page {
@@ -828,7 +831,7 @@ impl eframe::App for ImageViewer {
                                             let detail_lines = self.duplicate_details(expanded, member, &master_file_name, member_is_video);
                                             ui.horizontal(|ui| {
                                                 if let Some(t_path) = &source_path_opt {
-                                                    self.draw_thumbnail_async(ui, t_path, member, side_thumb);
+                                                    self.draw_thumbnail_async(ui, t_path, Some(member), side_thumb);
                                                 } else {
                                                     let (rect, _) = ui.allocate_exact_size(
                                                         egui::vec2(side_thumb, side_thumb),
@@ -958,7 +961,7 @@ impl eframe::App for ImageViewer {
                                                         ui.allocate_ui(egui::vec2(ui.available_width(), row_height), |ui| {
                                                             ui.horizontal(|ui| {
                                                                 if let Some(t_path) = &source_path_opt {
-                                                                    self.draw_thumbnail_async(ui, t_path, &item.file_name, side_thumb);
+                                                                    self.draw_thumbnail_async(ui, t_path, Some(&item.file_name), side_thumb);
                                                                 } else {
                                                                     let (rect, _) = ui.allocate_exact_size(
                                                                         egui::vec2(side_thumb, side_thumb),
@@ -1076,6 +1079,9 @@ impl eframe::App for ImageViewer {
                 self.show_image_editor(ui, ctx);
             } else if self.show_grid {
                 self.show_grid_view(ui, ctx);
+                if ctx.is_popup_open() {
+                    ctx.data_mut(|data| data.insert_temp(gallery_popup_id, true));
+                }
             } else {
                 if let Some(path) = self.images.get(self.current_index).cloned() {
                     if self.viewer_rotation_path.as_ref() != Some(&path) {

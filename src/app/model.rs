@@ -27,6 +27,20 @@ pub(crate) enum SearchMode {
     Ocr,
 }
 
+impl SearchMode {
+    pub(crate) fn is_ocr(self) -> bool {
+        matches!(self, Self::Ocr)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Filename => "Filename",
+            Self::Clip => "CLIP",
+            Self::Ocr => "OCR",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SemanticResultOrder {
     BestMatch,

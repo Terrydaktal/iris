@@ -54,10 +54,16 @@ impl AdvancedClipInputs {
     }
 
     pub(crate) fn has_clip_filters(&self) -> bool {
-        self.enabled
-            && (self.crop.is_some()
-                || !self.from_date.trim().is_empty()
-                || !self.through_date.trim().is_empty())
+        self.enabled && self.filter_count(SearchMode::Clip) != 0
+    }
+
+    pub(super) fn filter_count(&self, mode: SearchMode) -> usize {
+        usize::from(self.has_date_filter())
+            + usize::from(mode == SearchMode::Clip && self.crop.is_some())
+    }
+
+    fn has_date_filter(&self) -> bool {
+        !self.from_date.trim().is_empty() || !self.through_date.trim().is_empty()
     }
 }
 
@@ -165,79 +171,85 @@ impl Drop for AdvancedClipState {
 
 impl ImageViewer {
     pub(crate) fn draw_advanced_search_inputs(&mut self, ui: &mut egui::Ui) -> bool {
-        let inputs = &mut self.advanced_clip.inputs;
-        let date_row = ui.horizontal_wrapped(|ui| {
-            ui.label("Date range:");
-            let from_enter = edit_date_bound(ui, "From", &mut inputs.from_date);
-            let through_enter = edit_date_bound(ui, "Through", &mut inputs.through_date);
-            if ui
-                .add_enabled(
-                    !inputs.from_date.is_empty() || !inputs.through_date.is_empty(),
-                    egui::Button::new("Clear dates"),
-                )
-                .clicked()
-            {
-                inputs.from_date.clear();
-                inputs.through_date.clear();
+        ui.horizontal_wrapped(|ui| {
+            let submit = draw_date_filter(ui, &mut self.advanced_clip.inputs);
+            if self.semantic_mode == SearchMode::Clip {
+                self.draw_crop_filter(ui);
             }
-            from_enter || through_enter
-        });
-        date_row.response.on_hover_text("Both dates are inclusive. Uses the earliest EXIF, filesystem creation or modification, or filename date. Leave either end blank for no limit.");
-        if self.semantic_mode == SearchMode::Clip {
-            let label = "Required crop";
-            let value = &mut inputs.crop;
-            ui.push_id(label, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(label);
-                    let name = value
-                        .as_deref()
-                        .map(|path| {
-                            if is_clipboard_image_path(path) {
-                                "Clipboard image".into()
-                            } else {
-                                path.file_name()
-                                    .unwrap_or(path.as_os_str())
-                                    .to_string_lossy()
-                            }
-                        })
-                        .unwrap_or_else(|| "None (optional)".into());
-                    let name_label = ui.weak(name);
-                    if let Some(path) = value {
-                        name_label.on_hover_text(path.to_string_lossy());
-                    }
-                    if ui.button("Choose image").clicked()
-                        && let Some(path) = choose_search_image(label)
-                    {
-                        *value = Some(path);
-                    }
-                    if ui.button("Paste image").clicked() {
-                        match save_clipboard_image_to_temp(None) {
-                            Ok(Some(path)) => *value = Some(path),
-                            Ok(None) => {
-                                self.semantic_status = "There is no image in the clipboard.".into()
-                            }
-                            Err(error) => {
-                                self.semantic_status = format!("Could not paste image: {error}")
-                            }
-                        }
-                    }
-                    if ui
-                        .add_enabled(value.is_some(), egui::Button::new("Clear"))
-                        .clicked()
-                    {
-                        *value = None;
-                    }
-                });
-            });
-            if inputs.crop.is_some() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Slider::new(&mut inputs.region_percent, 50..=100).text("Min region match").suffix("%"))
-                        .on_hover_text("Minimum visual correlation to the crop. This is separate from the CLIP threshold.");
-                    ui.checkbox(&mut inputs.top_only, "Top third only");
-                });
-            }
+            submit
+        })
+        .inner
+    }
+
+    fn draw_crop_filter(&mut self, ui: &mut egui::Ui) {
+        enum CropAction {
+            Choose,
+            Paste,
+            Remove,
         }
-        date_row.inner
+
+        let crop = self.advanced_clip.inputs.crop.clone();
+        let button = if crop.is_some() {
+            "Required crop"
+        } else {
+            "Add crop"
+        };
+        let mut action = None;
+        ui.menu_button(button, |ui| {
+            for (label, option) in [
+                ("Choose image...", CropAction::Choose),
+                ("Paste image", CropAction::Paste),
+            ] {
+                if ui.button(label).clicked() {
+                    action = Some(option);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Only keep results that contain this image crop.");
+        if let Some(path) = crop.as_deref() {
+            ui.horizontal(|ui| {
+                self.draw_thumbnail_async(ui, path, None, 22.0);
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Remove required crop")
+                    .clicked()
+                {
+                    action = Some(CropAction::Remove);
+                }
+            })
+            .response
+            .on_hover_text(if is_clipboard_image_path(path) {
+                "Clipboard image".into()
+            } else {
+                path.to_string_lossy()
+            });
+            let inputs = &mut self.advanced_clip.inputs;
+            ui.add(
+                egui::Slider::new(&mut inputs.region_percent, 50..=100)
+                    .text("Min region match")
+                    .suffix("%"),
+            )
+            .on_hover_text(
+                "Minimum visual correlation to the crop. Separate from the CLIP threshold.",
+            );
+            ui.checkbox(&mut inputs.top_only, "Top third only");
+        }
+        match action {
+            Some(CropAction::Choose) => {
+                if let Some(path) = choose_search_image("Required crop") {
+                    self.advanced_clip.inputs.crop = Some(path);
+                }
+            }
+            Some(CropAction::Paste) => match save_clipboard_image_to_temp(None) {
+                Ok(Some(path)) => self.advanced_clip.inputs.crop = Some(path),
+                Ok(None) => self.semantic_status = "There is no image in the clipboard.".into(),
+                Err(error) => self.semantic_status = format!("Could not paste image: {error}"),
+            },
+            Some(CropAction::Remove) => self.advanced_clip.inputs.crop = None,
+            None => {}
+        }
     }
 
     pub(crate) fn submit_advanced_clip(&mut self, ctx: &egui::Context) {
@@ -377,9 +389,64 @@ fn choose_search_image(label: &str) -> Option<PathBuf> {
         .pick_file()
 }
 
+fn draw_date_filter(ui: &mut egui::Ui, inputs: &mut AdvancedClipInputs) -> bool {
+    let from = inputs.from_date.trim();
+    let through = inputs.through_date.trim();
+    let label = if !inputs.has_date_filter() {
+        "Any date".to_owned()
+    } else if MediaDateRange::parse(from, through).is_err() {
+        // Don't echo arbitrary text from the edit fields in the toolbar.
+        "Custom dates".to_owned()
+    } else {
+        match (from.is_empty(), through.is_empty()) {
+            (false, false) => format!("{from} to {through}"),
+            (false, true) => format!("From {from}"),
+            (true, false) => format!("Through {through}"),
+            (true, true) => unreachable!(),
+        }
+    };
+    let toggle = ui.button(format!("Date range: {label}")).on_hover_text(
+        "Both dates are inclusive. Uses the earliest EXIF, filesystem, or filename date.",
+    );
+    let id = toggle.id.with("date-range-open");
+    let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    open ^= toggle.clicked();
+    // The calendar opens its own floating area, outside this popover's bounds.
+    let submit = egui::Popup::from_response(&toggle)
+        .open_bool(&mut open)
+        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        .show(|ui| {
+            let from = ui
+                .horizontal(|ui| edit_date_bound(ui, "From", &mut inputs.from_date))
+                .inner;
+            let through = ui
+                .horizontal(|ui| edit_date_bound(ui, "Through", &mut inputs.through_date))
+                .inner;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(inputs.has_date_filter(), egui::Button::new("Clear dates"))
+                    .clicked()
+                {
+                    inputs.from_date.clear();
+                    inputs.through_date.clear();
+                }
+                if ui.button("Done").clicked() || from || through {
+                    ui.close();
+                }
+            });
+            from || through
+        })
+        .is_some_and(|popup| popup.inner);
+    ui.data_mut(|data| data.insert_temp(id, open));
+    submit
+}
+
 fn edit_date_bound(ui: &mut egui::Ui, label: &'static str, text: &mut String) -> bool {
     ui.push_id(label, |ui| {
-        ui.label(label);
+        ui.add_sized(
+            [52.0, ui.spacing().interact_size.y],
+            egui::Label::new(label),
+        );
         let response = ui.add(
             egui::TextEdit::singleline(text)
                 .hint_text("YYYY-MM-DD")

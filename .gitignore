@@ -2,6 +2,7 @@
 /target/
 
 # Local editor and tool state
+/.pi/
 /.antigravitycli/
 .idea/
 .vscode/

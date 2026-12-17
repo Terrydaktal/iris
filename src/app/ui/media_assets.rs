@@ -328,7 +328,7 @@ impl ImageViewer {
         &mut self,
         ui: &mut egui::Ui,
         path: &Path,
-        file_name: &str,
+        file_name: Option<&str>,
         side_thumb: f32,
     ) {
         let points = egui::Vec2::splat(side_thumb);
@@ -338,7 +338,7 @@ impl ImageViewer {
         }
         match self.thumbnail_loader.tile(
             path,
-            Some(file_name),
+            file_name,
             0.0,
             points,
             ThumbnailPlacement::Sidebar,
@@ -358,6 +358,7 @@ impl ImageViewer {
                 ui.painter()
                     .rect_filled(rect, 4.0, egui::Color32::from_gray(40));
                 let text = match state {
+                    _ if side_thumb <= 24.0 => "...",
                     PreviewTile::Failed if is_video_path(path) => "Video",
                     PreviewTile::Failed => "Error",
                     _ => "Loading",
