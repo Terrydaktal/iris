@@ -33,7 +33,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["main", "coherence_client", "easyocr_worker", "face_worker", "paddle_worker", "relocate_collection"]
+py-modules = ["main", "coherence_client", "index_journal", "remote_media", "easyocr_worker", "face_worker", "paddle_worker", "relocate_collection"]
 
 [tool.uv]
 package = true

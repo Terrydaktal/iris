@@ -79,28 +79,7 @@ if hasattr(cv2, "setLogLevel"):
     cv2.setLogLevel(0)
 
 
-IMAGE_EXTS = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".bmp",
-    ".tif",
-    ".tiff",
-    ".webp",
-    ".heic",
-    ".heif",
-}
-VIDEO_EXTS = {
-    ".mp4",
-    ".mov",
-    ".avi",
-    ".mkv",
-    ".webm",
-    ".m4v",
-    ".wmv",
-    ".mpg",
-    ".mpeg",
-}
+from remote_media import IMAGE_EXTS, VIDEO_EXTS, local_media
 
 DEFAULT_CLIP_MODEL = "hf-hub:timm/ViT-L-16-SigLIP2-384"
 DEFAULT_PADDLE_DET_MODEL = "PP-OCRv5_mobile_det"
@@ -291,16 +270,24 @@ class AppConfig:
     backend: str = "aimgr"
     host: str = "localhost"
     coherence_port: int = 18000
+    media_manifest: tuple = ()
+    migration_ledger: Path | None = None
+    hash_order: str = "auto"
+    verify_content: bool = False
     region_ocr: bool = False
     inference_profile: str = "interactive"
     prefetch: int = 4
+    model_revision: str = "v1"
+    source_digests: dict | None = None
     local_paddle: bool = False
+    journal: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
 class FrameRef:
     timestamp_sec: float
     image_path: Path
+    saved: dict | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -820,9 +807,17 @@ def parse_args() -> AppConfig:
     parser.add_argument("input_dir", type=Path, help="Directory to scan for media.")
     parser.add_argument("--local-paddle", action="store_true",
                         help="Use the local Paddle worker alongside aimgr (defaults to the isolated CUDA environment).")
+    parser.add_argument("--media-manifest",action="append",type=Path,default=[],help="Index only listed, hash-verified files (repeatable)")
+    parser.add_argument("--migration-ledger", type=Path, help="Read verified destination SHA-256 identities from a trusted tgbackman audit SQLite database")
+    parser.add_argument("--verify-content",action="store_true",help="Rehash even with unchanged file metadata")
+    parser.add_argument(
+        "--hash-order", choices=("auto", "physical", "scan"), default="auto",
+        help="Order fresh SHA-256 reads by first extent on Linux HDDs (auto), try on all devices (physical), or keep discovery order (scan).",
+    )
     parser.add_argument("--inference-profile",choices=["interactive","bulk"],default="interactive")
     parser.add_argument("--vision-profile", dest="inference_profile", choices=["interactive","bulk"],
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--model-revision",default="v1",help="Change this identifier after replacing local model weights")
     parser.add_argument("--backend", choices=("aimgr", "local", "coherence"), default="aimgr",
                         help="Use aimgr via the shared tunnel (default) or explicitly select local models.")
     parser.add_argument("--host", help="aimgr only: localhost (default) or a trusted SSH host such as ai.")
@@ -1221,7 +1216,10 @@ def parse_args() -> AppConfig:
             parser.error("Run uv sync --project paddle_cuda or supply --paddle-python for --local-paddle")
     return AppConfig(
         local_paddle=args.local_paddle,
+        media_manifest=tuple(args.media_manifest), migration_ledger=args.migration_ledger, verify_content=args.verify_content,
+        hash_order=args.hash_order,
         inference_profile=args.inference_profile,
+        model_revision=args.model_revision,
         backend=args.backend,
         host=host,
         coherence_port=port,
@@ -1602,12 +1600,20 @@ def compact_groups(row: pa.Scalar, field: str) -> list[dict[str, Any]] | None:
     ]
 
 
-def load_records(table) -> dict[str, dict[str, Any]]:
+def load_records(table, names=None) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
     vector_fields = {"face_groups": "face_embeddings", "clip_groups": "clip_embedding"}
     with TimedStep("Stage 0e/8 Startup stream DB rows"):
-        batches = table.search().limit(None).to_batches(batch_size=2048)
-        with progress(None, total=table.count_rows(), desc="Stage 0f/8 Startup normalize DB rows", unit="row") as bar:
+        def selected():
+            if names is None:
+                yield from table.search().limit(None).to_batches(batch_size=2048)
+                return
+            ordered=sorted(names)
+            for start in range(0,len(ordered),512):
+                where="file_name IN ("+",".join("'"+escape_sql(n)+"'" for n in ordered[start:start+512])+")"
+                yield from table.search().where(where).limit(None).to_batches(batch_size=512)
+        batches = selected()
+        with progress(None, total=table.count_rows() if names is None else len(names), desc="Stage 0f/8 Startup normalize DB rows", unit="row") as bar:
             for batch in batches:
                 columns = {name: batch[name] for name in vector_fields}
                 light = batch.select([name for name in batch.schema.names if name not in columns])
@@ -2069,7 +2075,7 @@ def safe_file_size(path: Path) -> int:
 
 def safe_image_dimensions(path: Path) -> tuple[int, int]:
     try:
-        with Image.open(path) as img:
+        with Image.open(local_media(path)) as img:
             width, height = img.size
             return int(width), int(height)
     except Exception:
@@ -2096,21 +2102,39 @@ def cache_image_metadata(
     image_items: list[MediaItem],
     force: bool = False,
     scan_stats: dict[Path, os.stat_result] | None = None,
+    journal=None,
 ) -> set[str]:
     pending: list[tuple[MediaItem, os.stat_result]] = []
+    dimensions = {}
+    conflicts = set()
+    def remember(digest, record):
+        if not digest or not record or record.get("is_video") or digest in conflicts:
+            return
+        size = record.get("image_width"), record.get("image_height")
+        if min(size[0] or 0, size[1] or 0) > 0 and dimensions.setdefault(digest, size) != size:
+            conflicts.add(digest)
+            dimensions.pop(digest)
     for item in progress(image_items, desc="Stage 3a/8 check cached image metadata", unit="image"):
         try:
             stat = (scan_stats or {}).get(item.source_path) or item.source_path.stat()
         except OSError:
             continue
         record = records.get(item.file_name)
+        if journal and not force:
+            digest = journal.keys[item.file_name]
+            for alias in journal.aliases.get(item.file_name, ()):
+                remember(digest, records.get(alias))
+            if item.file_name in journal.proven:
+                remember(digest, record)
         if not force and (
             record is not None
             and record.get("source_size") == stat.st_size
             and record.get("source_mtime_ns") == stat.st_mtime_ns
-            and record.get("image_width") is not None
-            and record.get("image_height") is not None
+            and (record.get("image_width") or 0) > 0
+            and (record.get("image_height") or 0) > 0
         ):
+            if journal:
+                remember(digest, record)
             continue
         pending.append((item, stat))
 
@@ -2120,12 +2144,20 @@ def cache_image_metadata(
 
     changed: set[str] = set()
     upsert_batch: list[dict[str, Any]] = []
+    reused = 0
     for item, stat in progress(pending, desc="Stage 3a/8 cache image metadata", unit="image"):
         try:
             stat = item.source_path.stat()
         except OSError:
             continue
-        width, height = safe_image_dimensions(item.source_path)
+        digest = journal.keys[item.file_name] if journal and not force else None
+        if digest in dimensions:
+            width, height = dimensions[digest]
+            reused += 1
+        else:
+            width, height = safe_image_dimensions(item.source_path)
+            if digest and digest not in conflicts and width > 0 and height > 0:
+                dimensions[digest] = (width, height)
         record = records.get(
             item.file_name,
             default_record(item.file_name, False, item.collection_id),
@@ -2139,6 +2171,7 @@ def cache_image_metadata(
         append_stage_upsert(table, records, upsert_batch, record)
         changed.add(item.file_name)
     upsert_records_batch(table, records, upsert_batch)
+    print_info(f"[metadata] {reused:,} dimensions reused by SHA-256; {len(pending)-reused:,} image reads")
     report_stage_complete("Stage 3a/8 cached image metadata", len(image_items), "images")
     return changed
 
@@ -2169,6 +2202,8 @@ def run_hash_gate_for_items(
     before_apply: Any | None = None,
     force_hash: bool = False,
     force_apply: bool = False,
+    source_digests=None,
+    journal=None,
 ) -> set[str]:
     if not items:
         report_stage_complete(stage_label, 0, "files")
@@ -2194,6 +2229,23 @@ def run_hash_gate_for_items(
     active_items: list[MediaItem] = []
     hash_results: dict[str, tuple[str | None, Exception | None]] = {}
     futures: dict[Future[str], MediaItem] = {}
+    cached_hashes = {}
+    hashing = {}
+    copies = {}
+    kind = "video" if is_video_items else "image"
+    if source_digests and not force_hash:
+        for item in items:
+            digest = source_digests.get(item.file_name)
+            if not digest:
+                continue
+            aliases = journal.aliases.get(item.file_name, ()) if journal else ()
+            for key in (item.file_name, *aliases):
+                donor = records.get(key)
+                if donor and donor.get("is_video") == is_video_items:
+                    cached = normalize_phash_hex(donor.get("phash_hex"))
+                    if cached:
+                        cached_hashes[digest] = cached
+                        break
 
     with ThreadPoolExecutor(max_workers=max(1, hash_workers)) as executor:
         for item in items:
@@ -2214,11 +2266,20 @@ def run_hash_gate_for_items(
                     tree.add(int(existing_hash, 16), item.file_name)
                 continue
             active_items.append(item)
+            digest = source_digests.get(item.file_name) if source_digests else None
+            if digest and not force_hash and existing_hash is None:
+                existing_hash = cached_hashes.get(digest)
+                if journal and not existing_hash:
+                    existing_hash = normalize_phash_hex(journal.cached_hash(item.file_name, kind))
             if existing_hash is not None and not force_hash:
                 hash_results[item.file_name] = (existing_hash, None)
                 continue
+            if digest and not force_hash:
+                if digest in hashing:
+                    copies[item.file_name] = hashing[digest]
+                    continue
+                hashing[digest] = item.file_name
             futures[executor.submit(compute_item_hash, item, hash_func)] = item
-
         if futures:
             for future in progress(
                 as_completed(futures),
@@ -2231,7 +2292,14 @@ def run_hash_gate_for_items(
                     hash_results[item.file_name] = (future.result(), None)
                 except Exception as exc:
                     hash_results[item.file_name] = (None, exc)
+                else:
+                    if journal:
+                        journal.save_hash(item.file_name, kind, hash_results[item.file_name][0])
+        if journal:
+            journal.db.commit()
 
+    for copy, source in copies.items():
+        hash_results[copy] = hash_results[source]
     if not futures:
         report_stage_complete(stage_label, len(items), "files")
     if before_apply is not None:
@@ -2372,6 +2440,7 @@ def run_phash_gate_stage(
         image_items,
         force=should_rerun_stage(cfg, "3a"),
         scan_stats=scan_stats,
+        journal=getattr(cfg, "journal", None),
     )
     image_items.sort(key=lambda item: cached_image_master_sort_key(item, records))
     if not image_items:
@@ -2392,6 +2461,7 @@ def run_phash_gate_stage(
         similarity_pct=cfg.phash_skip_similarity_pct,
         stage_label="Stage 3b/8 pHash images",
         hash_func=lambda item: compute_phash_hex(item.source_path),
+        journal=getattr(cfg, "journal", None),
         hash_workers=cfg.hash_workers,
         apply_stage_label="Stage 3d/8 apply image pHash groups",
         before_apply=lambda: run_video_frame_phash_stage(
@@ -2403,6 +2473,7 @@ def run_phash_gate_stage(
         ),
         force_hash=should_rerun_stage(cfg, "3b"),
         force_apply=should_rerun_stage(cfg, "3d"),
+        source_digests=getattr(cfg, "source_digests", None),
     )
 
 
@@ -2568,9 +2639,11 @@ def run_video_hash_gate_stage(
         similarity_pct=cfg.video_hash_skip_similarity_pct,
         stage_label="Stage 1a/8 VideoHash (videos)",
         hash_func=lambda item: compute_video_hash_hex(item.source_path),
+        journal=getattr(cfg, "journal", None),
         hash_workers=cfg.hash_workers,
         apply_stage_label="Stage 1b/8 VideoHash apply",
         force_hash=should_rerun_stage(cfg, "1a"),
+        source_digests=getattr(cfg, "source_digests", None),
         force_apply=should_rerun_stage(cfg, "1b"),
     )
 
@@ -3469,6 +3542,10 @@ def pending_ann(cfg, kind):
 def note_remote_work(cfg, kind, pending):
     # A stage may have committed Lance rows when the tunnel fails, before its
     # search side table was updated. Replay those keys even after switching backends.
+    if getattr(cfg, "journal", None):
+        with cfg.journal.db:
+            for item in pending:
+                cfg.journal.mark(item.file_name, (kind,))
     if cfg.backend in ("aimgr", "coherence") and not (kind == "ocr" and cfg.skip_ocr_ann):
         files = pending_ann(cfg, kind) | {item.file_name for item in pending}
         _persist_status(ann_pending_path(cfg, kind), {"files": sorted(files)})
@@ -3556,10 +3633,16 @@ def run_face_stage(
                         frame_path=str(frame_ref.image_path),
                         timeout_seconds=cfg.face_timeout_seconds,
                     )
-                    if should_skip_face_detection_by_shape(cfg, frame_ref.image_path):
+                    saved = serial_frame_state(cfg, item, frame_ref)
+                    if not force and not should_rerun_face_row(cfg, base, item) and "face" in saved:
+                        embeddings = saved["face"]
+                        if isinstance(embeddings, pa.Scalar):
+                            embeddings = embeddings.as_py()
+                    elif should_skip_face_detection_by_shape(cfg, frame_ref.image_path):
                         embeddings = []
                     else:
                         embeddings = worker.detect(frame_ref.image_path, cfg.face_timeout_seconds)
+                        checkpoint_frame(cfg, item, frame_ref, "face", embeddings)
                     remaining = cfg.max_face_embeddings_per_file - total_embeddings
                     if remaining <= 0:
                         embeddings = []
@@ -3673,11 +3756,31 @@ def embed_pending_clip_items(cfg, pending, embedder):
             embedder.close()
 
 
+def serial_frame_state(cfg, item, frame):
+    if frame.saved is not None:
+        return frame.saved
+    journal = getattr(cfg, "journal", None)
+    return journal.saved(journal.task(item, frame)) if journal else {}
+
+
+def checkpoint_frame(cfg, item, frame, stage, value):
+    journal = getattr(cfg, "journal", None)
+    if journal:
+        journal.save(stage, {journal.task(item, frame): value})
+        if frame.saved is not None:
+            frame.saved[stage] = value
+
+
 def _embed_pending_clip_items(cfg, pending, embedder):
     batch_size = cfg.clip_batch_size if cfg.clip_batch_files else 1
     for batch in clip_photo_batches(pending, batch_size):
         loaded = []
         for item in batch:
+            if not item.is_video and getattr(cfg, "journal", None) and not should_rerun_stage(cfg, "4a"):
+                saved = serial_frame_state(cfg, item, item.frame_refs[0])
+                if "clip" in saved:
+                    yield item, [saved["clip"]], None
+                    continue
             write_status(cfg, stage="clip", state="starting_file", file_name=item.file_name)
             try:
                 loaded.append((item, [read_image_bgr(frame.image_path) for frame in item.frame_refs]))
@@ -3774,6 +3877,8 @@ def run_clip_stage(
             }
             for i, frame_ref in enumerate(item.frame_refs)
         ]
+        if not item.is_video:
+            checkpoint_frame(cfg, item, item.frame_refs[0], "clip", vectors[0])
         # Keep existing SIFT linkage when refreshing the shortlist embeddings.
         recompute_aggregate_fields(base)
         append_stage_upsert(table, records, upsert_batch, base)
@@ -3840,12 +3945,17 @@ def run_paddle_detection_stage(
             try:
                 groups: list[dict[str, Any]] = []
                 for frame_ref in item.frame_refs:
-                    has_text = detector.has_text(frame_ref.image_path, cfg.paddle_ocr_max_side)
+                    saved = serial_frame_state(cfg, item, frame_ref)
+                    if not force and "paddle" in saved:
+                        has_text = saved["paddle"]
+                    else:
+                        has_text = detector.has_text(frame_ref.image_path, cfg.paddle_ocr_max_side)
+                        checkpoint_frame(cfg, item, frame_ref, "paddle", has_text)
                     groups.append(
                         {
                             "timestamp_sec": float(frame_ref.timestamp_sec),
                             "text_detected": bool(has_text),
-                            "text": None if has_text else "",
+                            "text": (None if force else saved.get("ocr")) if has_text else "",
                         }
                     )
             except remote.CoherenceError:
@@ -3961,6 +4071,10 @@ def run_easyocr_stage(
                         force or group.get("text") is None
                     ):
                         frame_path = item.frame_refs[i].image_path
+                        saved = serial_frame_state(cfg, item, item.frame_refs[i])
+                        if not force and "ocr" in saved:
+                            group["text"] = saved["ocr"]
+                            continue
                         attempts: list[tuple[str, int]] = [("primary", cfg.easyocr_max_side)]
                         if use_reduced_gpu_retry:
                             attempts.append(("reduced_gpu", reduced_max_side))
@@ -4010,6 +4124,7 @@ def run_easyocr_stage(
                             assert last_exc is not None
                             raise last_exc
                         group["text"] = text
+                        checkpoint_frame(cfg, item, item.frame_refs[i], "ocr", text)
                     elif group.get("text_detected") is False and group.get("text") is None:
                         group["text"] = ""
             except remote.CoherenceError:
@@ -4087,7 +4202,7 @@ def print_summary(records: dict[str, dict[str, Any]], media_items: list[MediaIte
 
 
 def read_image_bgr(path: Path) -> np.ndarray:
-    frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    frame = cv2.imread(str(local_media(path)), cv2.IMREAD_COLOR)
     if frame is None:
         raise RuntimeError(f"Failed to decode image: {path}")
     return frame
@@ -4610,6 +4725,9 @@ def run_cross_media_match_stage(
     image_paths: list[Path],
     video_paths: list[Path],
 ) -> set[str]:
+    if getattr(cfg,"media_manifest",()):
+        print("[cross-media] deferred until the next full scan; preserving links outside the delta")
+        return set()
     current_image_files = {scoped_file_name(cfg, path) for path in image_paths}
     current_video_files = {scoped_file_name(cfg, path) for path in video_paths}
     current_files = current_image_files | current_video_files
@@ -5744,10 +5862,18 @@ def delete_ann_rows_for_files_from_all_ann(cfg: AppConfig, file_names: set[str])
 
 
 def ensure_ann_index(table, index_name: str, stage_label: str) -> None:
+    from index_journal import defer_index
+    if defer_index.get():
+        return
     if table.count_rows() == 0:
         return
     index_names = {index.name for index in table.list_indices()}
     if index_name in index_names:
+        if hasattr(table,"index_stats"):
+            stats=table.index_stats(index_name)
+            if stats and stats.num_unindexed_rows >= 4096:
+                from datetime import timedelta
+                table.optimize(cleanup_older_than=timedelta(days=36500),delete_unverified=False)
         return
     print_info(f"{format_stage_label(stage_label)}: building vector index")
     table.create_index(
@@ -5813,6 +5939,34 @@ def sync_clip_ann_table(
         print_info(f"{format_stage_label('Stage 4b/8 CLIP ANN row build/delete')}: adding {len(rows)} CLIP vectors")
         table.add(rows)
     ensure_ann_index(table, f"{table_name}_vec_idx", "Stage 4c/8 CLIP ANN index build/finalize")
+
+
+def existing_ocr_vectors(db, cfg, journal):
+    """Reuse exact text only from this scan's compatible MiniLM collection."""
+    cache = {}
+    name = ann_table_name(cfg.table_name, "ocr")
+    if (should_rerun_stage(cfg, "8b") or cfg.model_revision != "v1"
+            or name not in db_table_names(db)):
+        return cache
+    table = db.open_table(name)
+    if get_fixed_vector_dim(table.schema) != 384:
+        return cache
+    aliases = {name for group in journal.aliases.values() for name in group}
+    for batch in table.search().select(["file_name", "text", "vector"]).limit(None).to_batches(batch_size=2048):
+        for index, key in enumerate(batch["file_name"].to_pylist()):
+            if (key not in journal.keys and key not in aliases) or key in journal.changed:
+                continue
+            text = batch["text"][index].as_py()
+            if not text or text in cache:
+                continue
+            vec = batch["vector"][index]
+            if not vec.is_valid:
+                continue
+            values = vec.values.to_numpy(zero_copy_only=False)
+            if np.isclose(np.linalg.norm(values), 1.0, atol=0.005):
+                cache[text] = vec
+    print_info(f"[aimgr] {len(cache):,} existing MiniLM text vectors available for reuse")
+    return cache
 
 
 def sync_ocr_ann_table(
@@ -5895,15 +6049,41 @@ def missing_ann_tables(db, base_table_name: str, records: dict[str, dict[str, An
 
 
 def main() -> None:
+    import fcntl
+    from index_journal import Journal
     cfg = parse_args()
+    if not cfg.input_dir.is_dir():
+        raise RuntimeError(f"Missing input directory: {cfg.input_dir}")
+    cfg.db_dir.mkdir(parents=True,exist_ok=True)
+    with (cfg.db_dir/"embedimages.lock").open("a") as lock:
+        fcntl.flock(lock.fileno(),fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal=Journal(cfg)
+        with contextlib.closing(journal.db):
+            run_index(cfg,journal)
+            if journal.failed_videos:
+                raise RuntimeError(f"{len(journal.failed_videos)} incomplete videos; rerun to retry")
+
+
+def run_index(cfg,journal):
+    import index_journal
+    api=sys.modules[__name__]
     if cfg.backend in ("aimgr", "coherence"):
         print_info(f"Inference: aimgr via {cfg.host}:{cfg.coherence_port} (device managed by gateway)")
     if not cfg.input_dir.exists() or not cfg.input_dir.is_dir():
         raise RuntimeError(f"Input directory does not exist or is not a directory: {cfg.input_dir}")
 
     with TimedStep(f"scan media under {cfg.input_dir}"):
-        scan_stats = discover_media_files(cfg.input_dir)
-        media_paths = sorted(scan_stats)
+        if cfg.media_manifest:
+            if cfg.repair_only or cfg.repair_image_masters or cfg.rerun_stages:
+                raise ValueError("Repair and forced rebuilds require a full scan")
+            scan_stats,expected=index_journal.manifest_scan(cfg,IMAGE_EXTS|VIDEO_EXTS)
+        else:
+            scan_stats,expected=discover_media_files(cfg.input_dir),{}
+        from remote_media import paired_previews
+        previews = paired_previews(cfg.input_dir,scan_stats)
+        media_paths = sorted(scan_stats.keys() - previews)
+        if previews:
+            print_info(f"[thumbnails] excluding {len(previews):,} verified previews from inference")
     if not media_paths:
         print("No supported photos/videos found.")
         return
@@ -5911,7 +6091,19 @@ def main() -> None:
     image_paths, video_paths = split_media(media_paths)
     print_info(f"{format_stage_label('Stage 0b/8 Startup split media files')}: {len(image_paths)} images, {len(video_paths)} videos")
     table = connect_table(cfg.db_dir, cfg.table_name)
-    records = load_records(table)
+    selected=None
+    if not cfg.repair_only:
+        journal.register(api,cfg,scan_stats,expected)
+        journal.preview_keys = {scoped_file_name(cfg, p) for p in previews}
+        if cfg.media_manifest:
+            tables=db_table_names(lancedb.connect(str(cfg.db_dir)))
+            kinds=["clip","face"]+([] if cfg.skip_ocr_ann else ["ocr"])
+            if all(ann_table_name(cfg.table_name,k) in tables for k in kinds):
+                selected=set(journal.keys)|{name for aliases in journal.aliases.values() for name in aliases}
+                selected.update(relative_file_name(cfg.input_dir,p) for p in media_paths)
+                for k in kinds:
+                    selected.update(journal.pending(k)|pending_ann(cfg,k))
+    records = load_records(table,selected)
     if cfg.backend in ("aimgr", "coherence") and not cfg.repair_only:
         # Never let the ordinary dimension-change/rebuild path silently replace
         # a user's existing index when switching between inference providers.
@@ -5926,7 +6118,11 @@ def main() -> None:
                 raise remote.CoherenceError(f"Existing {kind} index is incompatible with aimgr")
         if infer_clip_vector_dim(records, set(records)) not in (None, remote.CLIP_DIM):
             raise remote.CoherenceError("Existing SigLIP vectors are incompatible with aimgr")
-    migrate_legacy_records_for_scan(cfg, table, records, media_paths)
+    if not cfg.media_manifest:
+        migrate_legacy_records_for_scan(cfg, table, records, media_paths)
+    elif any(relative_file_name(cfg.input_dir,p) in records and scoped_file_name(cfg,p) not in records
+             for p in media_paths):
+        raise RuntimeError("Run one full scan before migrating legacy collection keys")
 
     if cfg.repair_only:
         media_items = build_media_items(cfg, image_paths, [], {})
@@ -5942,10 +6138,13 @@ def main() -> None:
         )
         return
 
+    cfg.source_digests=journal.keys
+    cfg.journal = journal
+    journal.prepare(api,cfg,records,table)
     changed_file_names = run_video_hash_gate_stage(cfg, table, records, video_paths)
     _, video_frame_map = extract_video_stills(cfg, video_paths, records)
     media_items = build_media_items(cfg, image_paths, video_paths, video_frame_map)
-    if not media_items:
+    if not media_items and not any(journal.pending(k) or pending_ann(cfg, k) for k in ("clip", "face", "ocr")):
         report_stage_complete("Stage 3a/8 cached image metadata", 0, "images")
         report_stage_complete("Stage 3b/8 pHash images", 0, "files")
         report_stage_complete("Stage 3d/8 apply image pHash groups", 0, "files")
@@ -6035,10 +6234,11 @@ def main() -> None:
     clip_sync_files = (
         set(records.keys())
         if should_rerun_stage(cfg, "4b") or clip_table_name not in db_table_names(db)
-        else clip_changed | pending_ann(cfg, "clip")
+        else clip_changed | pending_ann(cfg, "clip") | journal.pending("clip")
     )
     if clip_sync_files:
-        sync_clip_ann_table(db, cfg.table_name, records, clip_sync_files)
+        journal.sync("clip",clip_sync_files,
+                     lambda part:sync_clip_ann_table(db,cfg.table_name,records,part))
         complete_ann(cfg, "clip")
     else:
         report_stage_complete("Stage 4b/8 CLIP ANN row build/delete", 0, "files")
@@ -6050,10 +6250,11 @@ def main() -> None:
     face_sync_files = (
         set(records.keys())
         if should_rerun_stage(cfg, "6b") or face_table_name not in db_table_names(db)
-        else face_changed | pending_ann(cfg, "face")
+        else face_changed | pending_ann(cfg, "face") | journal.pending("face")
     )
     if face_sync_files:
-        sync_face_ann_table(db, cfg.table_name, records, face_sync_files)
+        journal.sync("face",face_sync_files,
+                     lambda part:sync_face_ann_table(db,cfg.table_name,records,part))
         complete_ann(cfg, "face")
     else:
         report_stage_complete("Stage 6b/8 Face ANN row build/delete", 0, "files")
@@ -6074,12 +6275,18 @@ def main() -> None:
     ocr_sync_files = set() if cfg.skip_ocr_ann else (
         set(records.keys())
         if should_rerun_stage(cfg, "8b") or ocr_table_name not in db_table_names(db)
-        else (paddle_changed | easyocr_changed | pending_ann(cfg, "ocr"))
+        else (paddle_changed | easyocr_changed | pending_ann(cfg, "ocr") | journal.pending("ocr"))
     )
     if cfg.skip_ocr_ann:
         report_stage_skipped('Stages 8b/8c OCR ANN', '--skip-ocr-ann was requested')
     elif ocr_sync_files:
-        sync_ocr_ann_table(db, cfg, cfg.table_name, records, ocr_sync_files)
+        if cfg.backend=="local":
+            sync_ocr_ann_table(db,cfg,cfg.table_name,records,ocr_sync_files)
+            journal.done("ocr",ocr_sync_files)
+        else:
+            vectors = existing_ocr_vectors(db, cfg, journal)
+            journal.sync("ocr",ocr_sync_files,
+                         lambda part:sync_ocr_ann_table(db,cfg,cfg.table_name,records,part,vector_cache=vectors))
         complete_ann(cfg, "ocr")
     else:
         report_stage_complete("Stage 8b/8 OCR ANN row build/delete", 0, "files")

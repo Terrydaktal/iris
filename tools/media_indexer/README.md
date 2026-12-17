@@ -3,6 +3,23 @@
 Incremental media indexing pipeline. Local GPU preprocessing and inference placement
 are independent. The indexer delegates CLIP/SigLIP2, face and OCR inference to aimgr by default.
 
+## Shared Telegram preview cache
+
+The local scanner and SSH media host consult the optional tgbackman cache at
+`$XDG_CACHE_HOME/iris/thumbnails.sqlite3` (default `~/.cache/iris/thumbnails.sqlite3`,
+override with `IRIS_THUMBNAIL_DB`). Run `tgbackman-thumbnails build --root
+/archive/chats --archive /archive/database/telegram_backup.db` on the storage
+host first. The same SQLite schema holds original Telegram thumbnails and generated
+previews. If the local copy is absent, the scanner and viewer can read the disk
+copy specified by `IRIS_THUMBNAIL_ARCHIVE` or `~/.config/iris/thumbnail-archive`.
+Keep the SSH worker code in sync; neither database is sent to the inference host.
+
+Only uniquely linked Telegram previews with matching identities and current
+file stamps on both sides of the scan are excluded from model work. A name
+ending in `_thumb` or a similar pHash is not enough. The scanner retains the
+file identities. If the cache is unavailable or the original is missing, the
+preview remains eligible. This does not purge old embeddings or delete files.
+
 ## Select the inference backend
 
 Run from this directory. Keep the same input directory, collection ID and
@@ -43,6 +60,38 @@ Completed media rows are reused; pending search-index updates are tracked in
 `embedimages-status/`. Keep this directory private. A forced rerun repeats
 the requested stages. Don't run multiple writers against the same database.
 
+`index_journal.py` keeps private SQLite checkpoints in `embedimages-status/`.
+The first full scan reads file contents for SHA-256 unless you supply
+`--migration-ledger /path/to/audit.sqlite3` from a trusted tgbackman migration.
+The ledger is opened read-only. The scan root must match its destination.
+Only directly verified regular files matching path, device, inode, size,
+mtime and ctime qualify. A hash belonging to a different copy does not qualify.
+Missing proofs fall back to reading files. Later runs need no ledger.
+Hashes checkpoint separately from indexed results every 1,024 new hashes
+or after five seconds at the next new hash, and on normal interruption.
+On Linux, `--hash-order auto` (default) groups fresh SHA-256 reads on
+rotational drives by filesystem and sorts them by the first mapped extent
+using FIEMAP. This is a seek hint, not guaranteed platter order, especially
+on Btrfs, fragmented files or layered storage. Unmapped files follow in
+discovery order. SSDs and unknown devices keep discovery order. Use
+`--hash-order physical` to try extent ordering regardless of drive detection,
+or `--hash-order scan` to disable it. This does not change the hash algorithm,
+verification rules, or the processing order of the AI models.
+
+Unchanged file signatures reuse hashes; `--verify-content` bypasses the
+ledger and caches and reprocesses untracked legacy rows.
+Use `--model-revision` when replacing weights. The managed pipeline shares
+results across exact matches with matching media type and frame timestamps,
+even if the completed copy sorts last. Full scans can reuse MiniLM vectors
+for identical OCR text in the same collection.
+
+## Incremental indexing
+
+Repeat `--media-manifest` for multiple tgbackman deltas in chronological order.
+Only list files within the original root. The indexer checks hashes before
+processing. Deltas don't remove rows, migrate legacy keys or refresh global
+cross-media links. Run an occasional full scan for those links. Missing search
+tables may require reading all database rows even for a delta.
 
 ## Stage Implementation Reference
 
