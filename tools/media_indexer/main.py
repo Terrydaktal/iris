@@ -1608,9 +1608,12 @@ def upsert_records_to_table(table, batch: list[dict[str, Any]]) -> None:
     batch = list(batch_by_file.values())
     arrow_batch = pa.Table.from_pylist([materialize_record(row) for row in batch], schema=SCHEMA)
     if hasattr(table, "merge_insert"):
+        # LanceDB 0.30.1 can report ambiguous matches on a partially indexed
+        # migrated table even when both sides are unique. Scan keys for this
+        # atomic merge; keep the scalar index available for reads.
         (
             table.merge_insert("file_name")
-            .use_index(True)
+            .use_index(False)
             .when_matched_update_all()
             .when_not_matched_insert_all()
             .execute(arrow_batch)

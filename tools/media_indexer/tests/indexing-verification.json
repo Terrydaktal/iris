@@ -1,0 +1,18 @@
+{
+  "scope": "Media index write and replay",
+  "artifact": "embedimages; Python with local LanceDB",
+  "requirements": [
+    {
+      "id": "IRIS-HASH-ORDER",
+      "owner": "media_indexer",
+      "contract": "SHA-256 reads on rotational storage use first-extent hints only for uncached paths. Preserve all hashes, shared-extent copies, resumed checkpoints and validation on unsupported filesystems.",
+      "tests": ["test_hash_order", "test_extent_hints", "test_migration_and_interrupted_hashes"]
+    },
+    {
+      "id": "IRIS-MERGE-REPLAY",
+      "owner": "media_indexer",
+      "contract": "After a partially committed run, replay mixed existing and new file keys without relying on the scalar index for matching. Keep the newest queued update per key, other rows, nested vectors and the lookup index. Repeating the batch must be idempotent.",
+      "tests": ["test_replay_upsert_with_partially_indexed_keys", "test_migration_and_interrupted_hashes"]
+    }
+  ]
+}

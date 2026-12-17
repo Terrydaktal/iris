@@ -3,6 +3,7 @@ import random
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import lancedb
 import main as indexer
@@ -10,6 +11,33 @@ import pyarrow as pa
 
 
 class IndexerPerformancePathTests(unittest.TestCase):
+    def test_replay_upsert_with_partially_indexed_keys(self):
+        # IRIS-MERGE-REPLAY: 0.30.1 rejected a unique batch on a migrated
+        # BTree. Small fresh indexes don't reliably reproduce its history,
+        # so check the join strategy as well as the persisted result.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = lancedb.connect(tmp)
+            rows = [indexer.default_record(f"fixture/{i}.jpg", False, "fixture")
+                    for i in range(4)]
+            rows[0]["clip_groups"] = [{"timestamp_sec": 0.0, "clip_embedding": [0.5, 0.25]}]
+            table = db.create_table("media_index", data=pa.Table.from_pylist(rows[:2], schema=indexer.SCHEMA))
+            table.create_scalar_index("file_name")
+            table.add(pa.Table.from_pylist([rows[2]], schema=indexer.SCHEMA))
+            changes = [dict(rows[i], source_size=i + 10) for i in (0, 2, 3)]
+            changes.insert(0, dict(rows[0], source_size=1))
+            expected = [dict(row, source_size=i + 10) if i != 1 else row
+                        for i, row in enumerate(rows)]
+            for _ in range(2):
+                builder = table.merge_insert("file_name")
+                with patch.object(table, "merge_insert", return_value=builder), \
+                        patch.object(builder, "use_index", wraps=builder.use_index) as strategy:
+                    indexer.upsert_records_to_table(table, changes)
+                    strategy.assert_called_once_with(False)
+                table = db.open_table("media_index")
+                stored = sorted(table.to_arrow().to_pylist(), key=lambda row: row["file_name"])
+                self.assertEqual(stored, expected)
+                self.assertTrue(any(idx.columns == ["file_name"] for idx in table.list_indices()))
+
     def test_grouped_hash_tree_matches_brute_force(self):
         rng = random.Random(127)
         data = [(f"{i:03}", rng.randrange(64)) for i in range(300)]
