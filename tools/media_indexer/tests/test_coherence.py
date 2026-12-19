@@ -379,3 +379,20 @@ def test_managed_face_rerun_preserves_row_on_busy_gateway(monkeypatch, tmp_path)
         rerun.main()
     table.merge_insert.assert_not_called()
     table.delete.assert_not_called()
+
+
+def test_binary_embedding_framing_and_shape_checks():
+    import struct
+
+    client = remote.Coherence()
+    client.http = MagicMock()
+    reply = client.http.getresponse.return_value.__enter__.return_value
+    reply.status = 200
+    meta = {"model": remote.MINILM, "matrix": [1, 384]}
+    frame = b"F32V1\n" + json.dumps(meta).encode() + b"\n" + struct.pack("<384f", 1, *([0] * 383))
+    reply.read.return_value = frame
+    assert client.embed(["test"])[0][0] == 1
+    for malformed in (frame[:-1], frame + b"x", frame.replace(b"384", b"383")):
+        reply.read.return_value = malformed
+        with pytest.raises(remote.CoherenceError):
+            client.embed(["test"])

@@ -191,7 +191,12 @@ def process_packet(api, cfg, group, clients, parallel, stats, save, token):
                 current = token
             try:
                 result = conn.batch(
-                    name, current, indices, size=1 if name == "paddle" else size, **opts
+                    name,
+                    current,
+                    indices,
+                    size=size,
+                    tune=cfg.inference_profile == "bulk",
+                    **opts,
                 )
                 break
             except remote.Expired:
@@ -234,7 +239,11 @@ def process_packet(api, cfg, group, clients, parallel, stats, save, token):
             "clip",
             todo["clip"],
             client,
-            **({"next_worker":"face"} if todo["face"] and cfg.inference_profile=="bulk" else {}),
+            **(
+                {"next_worker": "face"}
+                if todo["face"] and cfg.inference_profile == "bulk"
+                else {}
+            ),
             precision="auto"
             if cfg.inference_profile == "bulk" and client.auto
             else "fp32",
@@ -252,6 +261,14 @@ def process_packet(api, cfg, group, clients, parallel, stats, save, token):
             [i for i in todo["face"] if not group[i][2]],
             client,
             threshold=cfg.face_det_threshold,
+            **(
+                {"next_worker": "ocr"}
+                if todo["ocr"]
+                and cfg.inference_profile == "bulk"
+                and detection.done()
+                and any(detection.result()[1].values())
+                else {}
+            ),
         )
         results = {i: [] for i in todo["face"] if group[i][2]}
         for i, row in faces.items():

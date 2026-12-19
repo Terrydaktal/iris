@@ -266,6 +266,11 @@ class Coherence:
                     {
                         "Content-Type": mime,
                         "X-Aimgr-Client": "iris",
+                        **(
+                            {"X-Aimgr-Vectors": "f32-v1"}
+                            if name in {"clip/batch", "minilm"}
+                            else {}
+                        ),
                         "X-Aimgr-Profile": self.profile,
                         **(headers or {}),
                     },
@@ -315,7 +320,37 @@ class Coherence:
                     if reply.status != 200:
                         raise CoherenceError(f"aimgr {name}: HTTP {reply.status}")
                 try:
-                    result = json.loads(data)
+                    if data.startswith(b"F32V1\n") and name in {"clip/batch", "minilm"}:
+                        import struct
+
+                        _, meta, raw = data.split(b"\n", 2)
+                        result = json.loads(meta)
+                        dim = 384 if name == "minilm" else 1024
+                        if (
+                            not isinstance(result, dict)
+                            or len(raw) % (4 * dim)
+                            or result.get("matrix") != [len(raw) // (4 * dim), dim]
+                        ):
+                            raise ValueError
+                        rows = [
+                            list(row) for row in struct.iter_unpack(f"<{dim}f", raw)
+                        ]
+                        if name == "minilm":
+                            result["embeddings"] = rows
+                        else:
+                            items = result.get("items")
+                            if not isinstance(items, list) or not all(
+                                isinstance(x, dict) for x in items
+                            ):
+                                raise ValueError
+                            for item, vector_row in zip(
+                                (x for x in items if "error" not in x),
+                                rows,
+                                strict=True,
+                            ):
+                                item["embedding"] = vector_row
+                    else:
+                        result = json.loads(data)
                 except (ValueError, RecursionError):
                     raise CoherenceError(f"Malformed {name} response") from None
                 if not isinstance(result, dict) or (
@@ -425,6 +460,17 @@ class Coherence:
         ):
             raise CoherenceError("Missing or duplicate batch outputs")
         self.last_device = result.get("device", "unknown")
+        self.batch_metrics = {
+            key: result.get(key)
+            for key in (
+                "batch_widths",
+                "elapsed_ms",
+                "decode_ms",
+                "precision",
+                "device",
+                "oom_reductions",
+            )
+        }
         reductions = result.get("oom_reductions", 0)
         if reductions > self.reductions.get(name, 0):
             print(
